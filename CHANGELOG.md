@@ -1,5 +1,11 @@
 # AntiMark Guard Changelog
 
+## v0.1.9
+
+- 新增可选 `IDENTITY_ROTATE_BT_MAC=1`：Action 生成合法的本地管理蓝牙 MAC，写入 `/data/vendor/mac_addr/bt.mac` 并重启蓝牙；保存的新地址在重启后由一次性 boot worker 重新写回（原厂 `vendor.nv_mac` 每次开机会先还原原始值）。
+- 实测小米 10 Pro：写入后 `dumpsys bluetooth_manager` 的 Address 从原值变为新值，SN/Android ID/IMEI 安全配置不变；Wi-Fi MAC 未包含（`wlan.mac` 覆盖不能改变已连接的随机 WLAN MAC）。
+- `identity-restore` 会还原原始 `bt.mac` 并删除状态；默认关闭，可能影响已配对蓝牙设备。
+
 ## v0.1.8
 
 - 新增小米系设备硬保护：检测到 `ro.product.*` 品牌为 Xiaomi/Redmi/POCO 时，即使 `config.conf` 写了 `IDENTITY_ROTATE_IMEI=1`，运行时也会强制设回 `0`，绝不覆盖 IMEI1/IMEI2/MEID 属性；SN（含 `ro.ril.oem.psno`）、Android ID 等仍按模板轮换。

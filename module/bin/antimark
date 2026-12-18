@@ -4,7 +4,7 @@
 # never follow symlinks outside app data, never log identifier values.
 
 set -u
-VERSION="0.1.8"
+VERSION="0.1.9"
 PATH="/data/adb/ksu/bin:/data/adb/magisk:/data/adb/ap/bin:/data/adb/apd:/system/bin:/system/xbin:/vendor/bin:$PATH"
 export PATH
 
@@ -41,6 +41,9 @@ TEMPLATE_DIR="$STATE/templates"
 IDENTITY_DIR="$STATE/identities"
 BATCH_DIR="$IDENTITY_DIR/batches"
 ORIG_SSAID_DIR="$IDENTITY_DIR/original_ssaid"
+BT_MAC_FILE="/data/vendor/mac_addr/bt.mac"
+BT_MAC_NEW_FILE="$IDENTITY_DIR/bt_mac_new.bin"
+BT_MAC_ORIG_FILE="$IDENTITY_DIR/bt_mac_original.bin"
 HISTORY_FILE="$IDENTITY_DIR/history.tsv"
 PENDING_SSAID_FILE="$IDENTITY_DIR/pending_android_id.tsv"
 SSAID_LAST_APPLIED="$IDENTITY_DIR/android_id_applied_at.txt"
@@ -69,6 +72,7 @@ IDENTITY_ROTATE_IMEI=0
 IDENTITY_ROTATE_ANDROID_ID=1
 IDENTITY_ROTATE_CPUID=1
 IDENTITY_ROTATE_SETTINGS_IDS=1
+IDENTITY_ROTATE_BT_MAC=0
 ANDROID_ID_PACKAGES="*"
 SERIAL_SCHEME="auto"
 PKGS=""
@@ -169,6 +173,7 @@ load_config() {
   IDENTITY_ROTATE_ANDROID_ID=1
   IDENTITY_ROTATE_CPUID=1
   IDENTITY_ROTATE_SETTINGS_IDS=1
+  IDENTITY_ROTATE_BT_MAC=0
   ANDROID_ID_PACKAGES="*"
   SERIAL_SCHEME="auto"
   if [ -f "$CFG_FILE" ]; then
@@ -199,6 +204,7 @@ load_config() {
   case "$IDENTITY_ROTATE_ANDROID_ID" in 0|1) ;; *) IDENTITY_ROTATE_ANDROID_ID=1;; esac
   case "$IDENTITY_ROTATE_CPUID" in 0|1) ;; *) IDENTITY_ROTATE_CPUID=1;; esac
   case "$IDENTITY_ROTATE_SETTINGS_IDS" in 0|1) ;; *) IDENTITY_ROTATE_SETTINGS_IDS=1;; esac
+  case "$IDENTITY_ROTATE_BT_MAC" in 0|1) ;; *) IDENTITY_ROTATE_BT_MAC=0;; esac
   [ -n "$ANDROID_ID_PACKAGES" ] || ANDROID_ID_PACKAGES="*"
   if ! is_uint "$WATCH_INTERVAL" || [ "$WATCH_INTERVAL" -lt 2 ]; then WATCH_INTERVAL=10; fi
   if [ "$WATCH_INTERVAL" -gt 3600 ]; then WATCH_INTERVAL=3600; fi
@@ -1135,12 +1141,95 @@ apply_pending_android_id() {
   [ "$ap_overall" -eq 0 ]
 }
 
+bt_mac_is_valid_file() {
+  local bmv_file bmv_size
+  bmv_file=$1
+  [ -f "$bmv_file" ] || return 1
+  bmv_size=$(wc -c < "$bmv_file" 2>/dev/null | tr -d ' ')
+  [ "$bmv_size" = 6 ]
+}
+
+bt_mac_hex_to_bin() {
+  local bth_hex bth_out bth_fmt bth_i bth_pair bth_size
+  bth_hex=$1
+  bth_out=$2
+  [ "${#bth_hex}" -eq 12 ] || return 1
+  case "$bth_hex" in *[!0-9A-Fa-f]*) return 1;; esac
+  bth_fmt=""
+  bth_i=1
+  while [ "$bth_i" -le 11 ]; do
+    bth_pair=$(printf '%s' "$bth_hex" | cut -c"$bth_i-$((bth_i + 1))")
+    bth_fmt="${bth_fmt}\\$(printf '%03o' "$((0x$bth_pair))")"
+    bth_i=$((bth_i + 2))
+  done
+  printf "$bth_fmt" > "$bth_out" 2>/dev/null || return 1
+  bth_size=$(wc -c < "$bth_out" 2>/dev/null | tr -d ' ')
+  [ "$bth_size" = 6 ]
+}
+
+generate_bt_mac_hex() {
+  local gbt_raw gbt_first gbt_num gbt_rest
+  gbt_raw=$(rand_hex 12 upper) || return 1
+  gbt_first=$(printf '%s' "$gbt_raw" | cut -c1-2)
+  gbt_rest=$(printf '%s' "$gbt_raw" | cut -c3-12)
+  gbt_num=$((0x$gbt_first))
+  gbt_num=$(( (gbt_num | 2) & 254 ))
+  gbt_first=$(printf '%02X' "$gbt_num")
+  printf '%s\n' "${gbt_first}${gbt_rest}"
+}
+
+bt_mac_restart() {
+  local bmr_on
+  bmr_on=$(settings get global bluetooth_on 2>/dev/null | tr -d '\r\n')
+  if [ "$bmr_on" = 1 ]; then
+    svc bluetooth disable >/dev/null 2>&1 || return 1
+    sleep 1
+    svc bluetooth enable >/dev/null 2>&1 || return 1
+    sleep 2
+  fi
+  return 0
+}
+
+bt_mac_apply_file() {
+  local bma_file
+  bma_file=$1
+  bt_mac_is_valid_file "$bma_file" || return 1
+  [ -f "$BT_MAC_FILE" ] || return 1
+  cat "$bma_file" > "$BT_MAC_FILE" 2>/dev/null || return 1
+  bt_mac_restart || log "bt-mac: file applied but Bluetooth restart failed"
+  return 0
+}
+
+cmd_bt_mac_boot() {
+  local bmb_tries bmb_boot bmb_on
+  ensure_ready || return 1
+  [ "$ENABLED" = 1 ] || return 0
+  [ -s "$BT_MAC_NEW_FILE" ] || return 0
+  bmb_tries=0
+  while :; do
+    bmb_boot=$(getprop sys.boot_completed 2>/dev/null | tr -d '\r\n')
+    [ "$bmb_boot" = 1 ] && break
+    bmb_tries=$((bmb_tries + 1))
+    [ "$bmb_tries" -lt 180 ] || { log "bt-mac: boot_completed wait timed out"; return 1; }
+    sleep 1
+  done
+  sleep 4
+  if bt_mac_apply_file "$BT_MAC_NEW_FILE"; then
+    log "bt-mac: saved Bluetooth MAC applied after boot (address not logged)"
+  else
+    log "bt-mac: failed to apply saved Bluetooth MAC after boot"
+    return 1
+  fi
+  return 0
+}
+
 identity_rotate_internal() {
   local ir_mode ir_batch ir_work ir_p ir_old ir_active ir_selected_sn ir_selected_i1 ir_selected_i2 ir_selected_meid ir_selected_cpuid
   local ir_orig_sn ir_orig_i1 ir_orig_i2 ir_new_sn ir_new_i1 ir_new_i2 ir_new_meid ir_new_cpuid
   local ir_u ir_pkg ir_oldid ir_newid ir_n_sn ir_n_imei ir_n_meid ir_n_android ir_n_cpuid ir_n_settings ir_rc ir_total_after
   local ir_sb_bin ir_sb_ns ir_sb_key ir_sb_kind ir_sb_tpl ir_sb_old ir_sb_new ir_sb_applied ir_sb_failed
   local ir_serial_template
+  local ir_bt_hex ir_bt_ok ir_bt_applied
   ir_mode=${1:-hot}
   if [ "$ENABLED" != 1 ] || [ -f "$STATE/disable" ]; then
     log "identity: module disabled; no change"
@@ -1387,7 +1476,29 @@ EOF
     done < "$ir_work/settings_before.tsv"
   fi
 
-  if [ ! -s "$ir_work/new_props.tsv" ] && [ ! -s "$ir_work/ssaid_new.tsv" ] && [ ! -s "$ir_work/settings_new.tsv" ]; then
+  ir_bt_hex=""
+  ir_bt_ok=0
+  if [ "$IDENTITY_ROTATE_BT_MAC" = 1 ] && [ "$ir_mode" != boot ]; then
+    if bt_mac_is_valid_file "$BT_MAC_FILE"; then
+      if [ ! -f "$BT_MAC_ORIG_FILE" ]; then
+        if cp -a "$BT_MAC_FILE" "$BT_MAC_ORIG_FILE" 2>/dev/null; then
+          chmod 600 "$BT_MAC_ORIG_FILE" 2>/dev/null || true
+        else
+          log "identity: could not back up original Bluetooth MAC file"
+        fi
+      fi
+      ir_bt_hex=$(generate_bt_mac_hex) || ir_bt_hex=""
+      if [ -n "$ir_bt_hex" ] && bt_mac_hex_to_bin "$ir_bt_hex" "$ir_work/bt_mac_new.bin"; then
+        ir_bt_ok=1
+      else
+        log "identity: Bluetooth MAC generation failed; continuing without it"
+      fi
+    else
+      log "identity: Bluetooth MAC file unavailable: $BT_MAC_FILE"
+    fi
+  fi
+
+  if [ ! -s "$ir_work/new_props.tsv" ] && [ ! -s "$ir_work/ssaid_new.tsv" ] && [ ! -s "$ir_work/settings_new.tsv" ] && [ "$ir_bt_ok" -ne 1 ]; then
     log "identity: no new identifier was generated; no change"
     rm -rf "$ir_work"
     return 1
@@ -1426,6 +1537,22 @@ EOF
     log "identity: settings identifier overlay had $ir_sb_failed failure(s)"
   fi
 
+  ir_bt_applied=0
+  if [ "$ir_bt_ok" -eq 1 ]; then
+    if cp "$ir_work/bt_mac_new.bin" "$BT_MAC_NEW_FILE.tmp.$$" 2>/dev/null && chmod 600 "$BT_MAC_NEW_FILE.tmp.$$" 2>/dev/null && mv -f "$BT_MAC_NEW_FILE.tmp.$$" "$BT_MAC_NEW_FILE" 2>/dev/null; then
+      if bt_mac_apply_file "$BT_MAC_NEW_FILE"; then
+        ir_bt_applied=1
+      else
+        log "identity: failed to apply Bluetooth MAC file"
+        ir_rc=1
+      fi
+    else
+      log "identity: could not save Bluetooth MAC state"
+      rm -f "$BT_MAC_NEW_FILE.tmp.$$" 2>/dev/null || true
+      ir_rc=1
+    fi
+  fi
+
   if ! cp "$ir_work/new_props.tsv" "$IDENTITY_FILE.tmp.$$" 2>/dev/null || ! chmod 600 "$IDENTITY_FILE.tmp.$$" 2>/dev/null || ! mv -f "$IDENTITY_FILE.tmp.$$" "$IDENTITY_FILE" 2>/dev/null; then
     log "identity: could not write $IDENTITY_FILE; restore information may be incomplete"
     rm -f "$IDENTITY_FILE.tmp.$$" 2>/dev/null || true
@@ -1458,7 +1585,7 @@ EOF
 
   ir_total_after=$(wc -l < "$ir_work/after.tsv" 2>/dev/null | tr -d ' ')
   is_uint "$ir_total_after" || ir_total_after=0
-  log "identity: rotated $ir_total_after identifier value(s) (runtime properties applied: $ir_applied; failed: $ir_failed; settings IDs applied: $ir_sb_applied; failed: $ir_sb_failed; Android ID pending: $ir_n_android; batch $ir_batch); values not logged"
+  log "identity: rotated $ir_total_after identifier value(s) (runtime properties applied: $ir_applied; failed: $ir_failed; settings IDs applied: $ir_sb_applied; failed: $ir_sb_failed; Android ID pending: $ir_n_android; BT MAC applied: $ir_bt_applied; batch $ir_batch); values not logged"
 
   if [ "$ir_mode" = boot ] && [ -s "$ir_work/ssaid_new.tsv" ]; then
     if ! apply_pending_android_id; then ir_rc=1; fi
@@ -1553,8 +1680,10 @@ identity_restore_internal() {
   local irs_failed irs_restored irs_rp irs_p irs_orig irs_ufile irs_user irs_dest irs_tmp
   local irs_ssaid_failed irs_ssaid_restored
   local irs_sb_failed irs_sb_restored irs_sb_bin irs_sb_ns irs_sb_key irs_sb_orig
+  local irs_bt_failed
   irs_failed=0
   irs_restored=0
+  irs_bt_failed=0
   if [ -s "$ORIG_FILE" ]; then
     if ! irs_rp=$(find_resetprop); then
       log "identity: resetprop not found; cannot restore runtime properties now (reboot will use hardware values)"
@@ -1637,9 +1766,21 @@ identity_restore_internal() {
       fi
     fi
   fi
+  if [ -s "$BT_MAC_ORIG_FILE" ]; then
+    if bt_mac_is_valid_file "$BT_MAC_ORIG_FILE" && [ -f "$BT_MAC_FILE" ] && cat "$BT_MAC_ORIG_FILE" > "$BT_MAC_FILE" 2>/dev/null; then
+      log "identity: restored original Bluetooth MAC file"
+      rm -f "$BT_MAC_NEW_FILE" "$BT_MAC_ORIG_FILE" 2>/dev/null || true
+      bt_mac_restart || log "identity: Bluetooth MAC restored but Bluetooth restart failed"
+    else
+      irs_bt_failed=$((irs_bt_failed + 1))
+      log "identity: failed to restore Bluetooth MAC file"
+    fi
+  elif [ -s "$BT_MAC_NEW_FILE" ]; then
+    rm -f "$BT_MAC_NEW_FILE" 2>/dev/null || true
+  fi
   touch "$STATE/identity_disabled" 2>/dev/null || true
 
-  if [ "$irs_failed" -eq 0 ] && [ "$irs_ssaid_failed" -eq 0 ] && [ "$irs_sb_failed" -eq 0 ]; then
+  if [ "$irs_failed" -eq 0 ] && [ "$irs_ssaid_failed" -eq 0 ] && [ "$irs_sb_failed" -eq 0 ] && [ "$irs_bt_failed" -eq 0 ]; then
     log "identity: restored runtime properties ($irs_restored), settings identifiers ($irs_sb_restored) and Android ID backups ($irs_ssaid_restored user(s)); Android ID changes made on disk load on next boot"
     return 0
   fi
@@ -1870,7 +2011,7 @@ cmd_status() {
   for d in "$BACKUP_DIR"/*; do [ -d "$d" ] || continue; case "${d##*/}" in .*) continue;; esac; count=$((count + 1)); done
   echo "backups=$count"
   echo "identity_enable=$IDENTITY_ENABLE identity_props=$IDENTITY_PROPS rotate_on_clean=$IDENTITY_ROTATE_ON_CLEAN"
-  echo "identity_options rotate_imei=$IDENTITY_ROTATE_IMEI rotate_android_id=$IDENTITY_ROTATE_ANDROID_ID rotate_cpuid=$IDENTITY_ROTATE_CPUID rotate_settings_ids=$IDENTITY_ROTATE_SETTINGS_IDS android_id_packages=$ANDROID_ID_PACKAGES"
+  echo "identity_options rotate_imei=$IDENTITY_ROTATE_IMEI rotate_android_id=$IDENTITY_ROTATE_ANDROID_ID rotate_cpuid=$IDENTITY_ROTATE_CPUID rotate_settings_ids=$IDENTITY_ROTATE_SETTINGS_IDS rotate_bt_mac=$IDENTITY_ROTATE_BT_MAC android_id_packages=$ANDROID_ID_PACKAGES"
   echo "templates_dir=$TEMPLATE_DIR"
   if [ -f "$STATE/identity_disabled" ]; then echo "identity_overlay=restored_or_manually_disabled"; fi
   rp=$(find_resetprop 2>/dev/null || true)
@@ -1971,6 +2112,13 @@ acquire_watch_lock() {
 
 cmd_service() {
   ensure_ready || return 1
+  if [ "$IDENTITY_ROTATE_BT_MAC" = 1 ] && [ -s "$BT_MAC_NEW_FILE" ]; then
+    if command -v setsid >/dev/null 2>&1; then
+      setsid "$0" bt-mac-boot </dev/null >/dev/null 2>&1 &
+    else
+      "$0" bt-mac-boot </dev/null >/dev/null 2>&1 &
+    fi
+  fi
   if [ "$WATCH" != 1 ]; then
     # Action-only mode: do not leave a background watcher behind.
     log "watcher: disabled in config (WATCH=$WATCH); service not started"
@@ -2043,6 +2191,7 @@ main() {
   case "$cmd" in
     boot) cmd_boot;;
     service) cmd_service;;
+    bt-mac-boot) cmd_bt_mac_boot;;
     action|run) cmd_action;;
     status) cmd_status;;
     rotate-id) cmd_rotate_id;;
