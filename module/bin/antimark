@@ -4,7 +4,7 @@
 # never follow symlinks outside app data, never log identifier values.
 
 set -u
-VERSION="0.1.5"
+VERSION="0.1.6"
 PATH="/data/adb/ksu/bin:/data/adb/magisk:/data/adb/ap/bin:/data/adb/apd:/system/bin:/system/xbin:/vendor/bin:$PATH"
 export PATH
 

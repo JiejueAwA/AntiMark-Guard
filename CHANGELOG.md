@@ -1,5 +1,11 @@
 # AntiMark Guard Changelog
 
+## v0.1.6
+
+- 模块作者字段改为 `d3Ck`。
+- 明确系统显示边界：Action 会立即更新运行时属性与 settings 标识符，Android ID 在下次开机写入；重启后由开机脚本重新应用。
+- 拨号 `*#06#` 与设置里的 IMEI/MEID 来自电话服务/调制解调器，当前纯属性模块不会改变这些入口的显示；需要额外的 LSPosed/Zygisk TelephonyManager hook 才能尝试，本版本未包含该 hook。
+
 ## v0.1.5
 
 - 接入 Magisk / KernelSU 通用的 `updateJson` 更新源；每个 release 附件包含 `update.json`、`changelog.md`、`SHA256SUMS` 和可刷入 zip。

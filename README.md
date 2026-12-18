@@ -1,4 +1,4 @@
-# AntiMark Guard（防标记模块）v0.1.5
+# AntiMark Guard（防标记模块）v0.1.6
 
 一个**默认纯手动 Action、默认 dry-run、默认未绑定任何应用**的 KernelSU / Magisk / APatch 模块，包含三部分：
 
@@ -41,11 +41,14 @@
 | 标识 | 本模块的处理 | 生效时间 | 边界 |
 |---|---|---|---|
 | SN | 覆盖 `ro.serialno`、`ro.boot.serialno`（以及若存在则 `vendor.gsm.serial`、`persist.radio.serialno`，由 `IDENTITY_PROPS` 选择）；默认按厂商选择小米/欧加真/通用模板 | `resetprop -n` 立即热覆盖；重启后由 `post-fs-data.sh` 重新应用 | 仅内存属性；不改硬件/分区/内核或 modem 真实序列号；不同厂商/系统版本接受格式可能不同 |
-| IMEI / MEID | 用 `resetprop -n` 覆盖设备上存在的 3 组属性：9 个 IMEI1 属性、5 个 IMEI2 属性、4 个 MEID 属性 | 同 SN，热覆盖并开机重新应用 | **仅属性层尽力而为**；不写 EFS/modem/分区，不保证 `TelephonyManager`、RIL、基带返回的值改变；真正的物理 IMEI/MEID 不变 |
+| IMEI / MEID | 用 `resetprop -n` 覆盖设备上存在的 3 组属性：9 个 IMEI1 属性、5 个 IMEI2 属性、4 个 MEID 属性 | 同 SN，热覆盖并开机重新应用 | **仅属性层尽力而为**；不写 EFS/modem/分区，不保证 `TelephonyManager`、RIL、基带返回的值改变；真正的物理 IMEI/MEID 不变；**不会因此改变系统设置页或 `*#06#` 显示的 IMEI/MEID** |
 | `ro.boot.cpuid` | 用 `resetprop -n` 覆盖 `ro.boot.cpuid`（测试机格式 `0x` + 8 位十六进制） | 热覆盖并开机重新应用 | 仅该属性；不改 `ro.build.id` / `ro.build.fingerprint` 等构建指纹 |
 | 每应用 Android ID | 修改 `/data/system/users/<uid>/settings_ssaid.xml` 中每个包的 SSAID 行（`value` 与 `defaultValue`） | **Action 先暂存，下次开机 `post-fs-data` 阶段写入，再由 Android 加载**；不是当前进程热更新 | 只对选择包生效；不修改 `settings_ssaid.xml` 的 `userkey` 行；测试时只在合成文件上验证，没有动真的系统 SSAID 文件 |
 | settings 数据库标识符 | `settings secure android_id`、`secure bluetooth_address`、`global extm_uuid`、`system key_mqs_uuid`（本机实际存在且非 `null` 的项） | `settings put` 立即写入并持久化；重启后由设置数据库继续生效 | 仅主用户/当前命令用户；缺失或为 `null` 的项自动跳过；`bluetooth_address` 只是设置值，未必改变实际蓝牙 MAC，UUID 类服务是否实时读取也不保证 |
 | OAID / VAID 文件、`ad_aaid`、`gcbooster_uuid`、Widevine 等 | 不处理 | — | 测试机上 `ad_aaid` / `gcbooster_uuid` 为 `null`；OAID/VAID 持久化文件带二进制长度头，原分析脚本的直接写 16 字节方式会破坏格式，本模块不照搬 |
+
+> [!WARNING]
+> **设置页与 `*#06#` 的显示边界（v0.1.6 重点说明）**：拨号 `*#06#` 和系统“关于手机”里的 IMEI/MEID 通常由电话服务向调制解调器/基带查询，不是读取 `persist.radio.imei*`、`ro.ril.oem.*` 这些属性。因此本模块的 Action 即使已覆盖这些属性并重启，**`*#06#` 和设置里的 IMEI/MEID 仍会显示原机值**；这是现有纯 root 脚本模块的能力边界，不是 bug。若要那些入口显示假 IMEI，需要额外构建并启用 LSPosed/Zygisk 层来 hook `TelephonyManager`（而且通常必须覆盖电话/拨号器进程，单独 hook 设置页可能仍无效）；本版本**不包含**该 hook，也不会通过修改基带/EFS 改真实 IMEI。SN、Android ID 等若系统入口读取对应属性/SSAID，则重启后可能看到新值；不同 ColorOS/MIUI 版本的“序列号”来源可能不同，需实测确认。
 
 IMEI/MEID 属性分组（写死在核心脚本中；不存在的属性自动跳过）：
 
@@ -93,12 +96,13 @@ IMEI/MEID 属性分组（写死在核心脚本中；不存在的属性自动跳�
   - v0.1.3 参考外部分析脚本扩充了 `ro.boot.cpuid` 和 4 个 settings 标识符，同时保留本模块的格式校验、原子写入、去重和原值快照；成品包通过 `ksud` 安装到待激活目录验证了权限、11 个模板文件（10 个模板 + 说明）、默认 Action/Service 后已清理，未再次真实重启。当时由设备侧 195 项 identity 测试覆盖。
   - v0.1.4 按给定样例加入厂商 SN 规则：Xiaomi `{DEC:5}/{ALNUMU:9}`、欧加真原机样式 `3B{ALNUMU:14}`、欧加真格机 8 位样式 `{ALPHAU:5}{DEC:3}`、通用 `{HEX:8}`；MEID 改为 14 位纯数字。identity 测试扩展到 212 项（合计 349 项）并全部通过；成品包通过 `ksud` 待激活安装验证了权限、14 个模板文件（13 个模板 + 说明）及默认 Action/Service 后已清理，未再次真实重启。
   - v0.1.5 仅增加 GitHub Release 更新源/发布工具链并提升版本号；清理与标识符行为未变，运行时测试沿用 v0.1.4 的 349 项通过结果（本轮设备未连接，未重跑最终 v0.1.5 的设备测试）。v0.1.5 已通过 GitHub Actions 发布：<https://github.com/JiejueAwA/AntiMark-Guard/releases/tag/v0.1.5>；实测 `releases/latest/download/update.json` 返回 200 且指向该版本的 zip/changelog，远程 zip 的 24 个文件内容与本地构建一致（Actions 重打包的 zip SHA-256 为 `9c01633ae95243c609c67a96dea43107362e004e7fe1cacc35de0a36510f76a4`，以 Release 的 `SHA256SUMS` 为准）。
+  - v0.1.6 将作者改为 `d3Ck`，版本号/更新源升到 `v0.1.6` / `versionCode 7`；运行时行为未改，仍沿用 v0.1.4 的 349 项测试结果。此版本没有加入 `*#06#`/设置页 IMEI 的 LSPosed/Zygisk hook；新连接的 OnePlus PHP110 没有 root（`su` 不存在、`ro.debuggable=0`），未在其上刷装或测试，也未改动该手机。
 
 ## 目录与打包文件
 
 | 路径 | 用途 |
 |---|---|
-| `dist/antimark_guard-v0.1.5.zip` | 本地按真实仓库构建的包；正式下载请用 GitHub Release 附件（Actions 重新构建，校验和以 Release 内 `SHA256SUMS` 为准） |
+| `dist/antimark_guard-v0.1.6.zip` | 本地按真实仓库构建的包；正式下载请用 GitHub Release 附件（Actions 重新构建，校验和以 Release 内 `SHA256SUMS` 为准） |
 | `dist/SHA256SUMS` | 成品包 SHA-256 |
 | `module/module.prop` | 模块元数据 |
 | `module/customize.sh` | 恢复安装后被 KernelSU 设为 0644 的脚本执行位 |
@@ -121,7 +125,7 @@ IMEI/MEID 属性分组（写死在核心脚本中；不存在的属性自动跳�
 
 ## 安装与默认值
 
-1. 用 KernelSU / SukiSU / Magisk / APatch 管理器刷入本仓库 [v0.1.5 Release](https://github.com/JiejueAwA/AntiMark-Guard/releases/tag/v0.1.5) 页下载的 `antimark_guard-v0.1.5.zip`（或在 root adb shell 用 `/data/adb/ksud module install <zip路径>`）。
+1. 用 KernelSU / SukiSU / Magisk / APatch 管理器刷入本仓库 [v0.1.6 Release](https://github.com/JiejueAwA/AntiMark-Guard/releases/tag/v0.1.6) 页下载的 `antimark_guard-v0.1.6.zip`（或在 root adb shell 用 `/data/adb/ksud module install <zip路径>`）。
 2. 重启一次，让模块进入正式模块目录并使 `post-fs-data.sh` 可运行。
 3. 首次启动默认值：`packages.conf` 为空、`ENABLED=1`、`DRY_RUN=1`、`WATCH=0`、`SYSTEM_EXTRA_ENABLE=1`、`IDENTITY_ENABLE=0`。没有后台常驻 watcher，也不会自动删改任何东西。第一次手动 Action 只会初始化系统残留基线并报告无匹配（除非你之后添加了包和规则）。
 4. 状态目录 `/data/adb/antimark` 根专用（700），配置/历史/模板默认 600。已有配置、模板、规则、历史不会在升级时被覆盖（缺失文件才从模块模板补齐）。
@@ -437,7 +441,7 @@ adb shell su -c 'sh /data/local/tmp/antimark_tests/device_identity_test.sh /data
 - 系统残留检测是“新增路径对照基线”的启发式，并不理解文件内容；它不会清理基线时已存在的残留，也不会进入 `/mnt/vendor/persist` 子目录。过期的基线可能把新系统文件误当候选；在更新系统、安装 DRM 应用后请先用 dry-run 查看并用 `reset-baseline` 重建基线。
 - 本机测试确认 `/persist` 不存在，`/data/mediadrm` 和 `/mnt/vendor/persist` 存在；真实 `/data/mediadrm` 为空，`/mnt/vendor/persist` 顶层只有 `wlan_mac.bin` 一个普通文件。模块不会修改或删除两者中已有的系统文件。
 - IMEI/MEID 和 `ro.boot.cpuid` 只是运行时属性覆盖，不改真实基带/分区，也不能保证 `TelephonyManager` 或所有读取路径随之改变；不同厂商/Android 版本的属性名或读取路径可能不同。`ro.serialno` 也不是所有反作弊的唯一读取路径（已缓存值、内核/基带路径可能看到另一值）。
-- Android ID 轮换只在下次开机由 `post-fs-data` 改写 `settings_ssaid.xml`；不会在本次运行中热刷新。该路径已在合成文件上实测，但 v0.1.5 没有再做一次真实重启来验证实际开机时序。
+- Android ID 轮换只在下次开机由 `post-fs-data` 改写 `settings_ssaid.xml`；不会在本次运行中热刷新。该路径已在合成文件上实测，但 v0.1.6 没有再做一次真实重启来验证实际开机时序。
 - `settings secure android_id`、`bluetooth_address`、`extm_uuid`、`key_mqs_uuid` 只是设置数据库/属性层可见值，不保证蓝牙控制器 MAC 或各厂商服务实际采用的新值；这些值只在当前用户上轮换，测试使用 shim，未在真实设置数据库上实测。`ad_aaid`、`gcbooster_uuid` 测试机为 `null`，不会创建；OAID/VAID 持久化文件没有轮换。
 - 历史、快照包含真实或生成中的设备标识符；它们仅 root 可读，请不要上传、分享或留存在不受信任的备份中。
 - 不保证“防标记/防封号/过检测”效果；服务端标记、账号处罚和平台风控不是本地清文件或改属性可以保证消除的。
