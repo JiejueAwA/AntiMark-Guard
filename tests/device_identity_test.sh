@@ -14,6 +14,10 @@ HISTORY_FILE="$STATE/identities/history.tsv"
 export ANTIMARK_STATE_DIR="$STATE"
 export ANTIMARK_TEST_DATA_ROOT="$T/userdata"
 export ANTIMARK_TEST_USERS_DIR="$USERS"
+# Test-only override: this synthetic test rotates IMEI-like runtime properties
+# and restores them before exit without rebooting. Never reboot mid-test on a
+# Xiaomi device: a saved IMEI overlay triggers errimei_dev -> recovery.
+export ANTIMARK_TEST_ALLOW_XIAOMI_IMEI=1
 unset ANTIMARK_TEST_FORCE_RUNNING ANTIMARK_TEST_RUNNING_FILE ANTIMARK_TEST_MEDIADRM_DIR ANTIMARK_TEST_PERSIST_DIR
 umask 077
 

@@ -1,4 +1,4 @@
-# AntiMark Guard（防标记模块）v0.1.7
+# AntiMark Guard（防标记模块）v0.1.8
 
 一个**默认纯手动 Action、默认 dry-run、默认未绑定任何应用**的 KernelSU / Magisk / APatch 模块，包含三部分：
 
@@ -49,7 +49,7 @@
 
 > [!WARNING]
 > [!CAUTION]
-> **v0.1.7 安全默认值（小米 10 Pro 实测）**：在小米 10 Pro 上开启 `IDENTITY_ENABLE=1` 且 `IDENTITY_ROTATE_IMEI=1` 后，重启时 modem 报 `CRITICAL_DATA_CHECK_FAILE`，内核 `errimei_dev` 报 “the NV has been destroyed, should restart to recovery”，手机在第二屏自动重启并进入 recovery。恢复方法是关闭身份覆盖（`IDENTITY_ENABLE=0`）、创建 `/data/adb/antimark/identity_disabled`、把 `/data/adb/antimark/identities/original_ssaid/0/settings_ssaid.xml` 还原到 `/data/system/users/0/settings_ssaid.xml`，之后即可正常开机。**该机型不要把 `IDENTITY_ROTATE_IMEI` 设为 1**；因此 v0.1.7 将 `IDENTITY_ROTATE_IMEI` 默认改为 `0`（v0.1.6 默认是 1，是本次事故的来源）。已有旧 `config.conf` 里的值不会被自动覆盖，升级后请手动确认它是 `0`。
+> **v0.1.8 小米系硬保护（小米 10 Pro 实测）**：在小米 10 Pro 上开启 `IDENTITY_ENABLE=1` 且 `IDENTITY_ROTATE_IMEI=1` 后，重启时 modem 报 `CRITICAL_DATA_CHECK_FAILE`，内核 `errimei_dev` 报 “the NV has been destroyed, should restart to recovery”，手机在第二屏自动重启并进入 recovery。恢复方法是关闭身份覆盖（`IDENTITY_ENABLE=0`）、创建 `/data/adb/antimark/identity_disabled`、把 `/data/adb/antimark/identities/original_ssaid/0/settings_ssaid.xml` 还原到 `/data/system/users/0/settings_ssaid.xml`，之后即可正常开机。**小米系不能动 IMEI**；v0.1.7 先把默认值改为 `0`，v0.1.8 进一步加硬保护：检测到 Xiaomi/Redmi/POCO 品牌时，即使旧 `config.conf` 仍写 `IDENTITY_ROTATE_IMEI=1`，运行时也会强制置 `0`，不会覆盖 IMEI/MEID 属性。SN（含 `ro.ril.oem.psno`）仍可自由轮换。
 >
 > **设置页与 `*#06#` 的显示边界（v0.1.7 重点说明）**：实测小米 10 Pro 的 `*#06#` 对话框里 S/N 来自属性 `ro.ril.oem.psno`（不是 `ro.serialno`）；v0.1.6 已把它加入默认 SN 属性组，所以 Action 后该属性的新值可被读取该属性的界面显示（是否需要重启取决于界面缓存，未完成验证）。但拨号 `*#06#` 和系统“关于手机”里的 **IMEI/MEID** 由电话服务向调制解调器/基带查询，不是读取 `persist.radio.imei*`、`ro.ril.oem.*` 这些属性。因此本模块的 Action 即使已覆盖这些属性并重启，**`*#06#` 和设置里的 IMEI/MEID 仍会显示原机值**；这是现有纯 root 脚本模块的能力边界，不是 bug。若要那些入口显示假 IMEI，需要额外构建并启用 LSPosed/Zygisk 层来 hook `TelephonyManager`（而且通常必须覆盖电话/拨号器进程，单独 hook 设置页可能仍无效）；本版本**不包含**该 hook，也不会通过修改基带/EFS 改真实 IMEI。SN、Android ID 等若系统入口读取对应属性/SSAID，则重启后可能看到新值；不同 ColorOS/MIUI 版本的“序列号”来源可能不同，需实测确认。magic mount 可以替换只读的 `build.prop`，但它仍只是改变系统属性，不会让电话服务返回假 IMEI。
 
@@ -101,12 +101,13 @@ IMEI/MEID 属性分组（写死在核心脚本中；不存在的属性自动跳�
   - v0.1.5 仅增加 GitHub Release 更新源/发布工具链并提升版本号；清理与标识符行为未变，运行时测试沿用 v0.1.4 的 349 项通过结果（本轮设备未连接，未重跑最终 v0.1.5 的设备测试）。v0.1.5 已通过 GitHub Actions 发布：<https://github.com/JiejueAwA/AntiMark-Guard/releases/tag/v0.1.5>；实测 `releases/latest/download/update.json` 返回 200 且指向该版本的 zip/changelog，远程 zip 的 24 个文件内容与本地构建一致（Actions 重打包的 zip SHA-256 为 `9c01633ae95243c609c67a96dea43107362e004e7fe1cacc35de0a36510f76a4`，以 Release 的 `SHA256SUMS` 为准）。
   - v0.1.6 将作者改为 `d3Ck`，版本号/更新源升到 `v0.1.6` / `versionCode 7`，并把 MIUI `*#06#` 实测的 S/N 来源属性 `ro.ril.oem.psno` 加入 SN 白名单与默认值。其余运行时行为沿用 v0.1.4 的 349 项测试结果；v0.1.6 未重跑设备测试（设备在验证中途被用户断联）。测试机上 Action 成功轮换了 21 个属性并暂存 36 行 Android ID，但发现真实 settings 写入返回 `Failed transaction`、尚未修复；当时也未执行 `identity-restore`，测试机的配置/身份/临时文件处于测试中间态，恢复步骤见交付说明。此版本没有加入 `*#06#`/设置页 IMEI 的 LSPosed/Zygisk hook；新连接的 OnePlus PHP110 没有 root（`su` 不存在、`ro.debuggable=0`），未在其上刷装或测试，也未改动该手机。
   - v0.1.7 将 `IDENTITY_ROTATE_IMEI` 默认改为 `0`，避免小米 10 Pro 上 IMEI/MEID 属性覆盖触发 modem/errimei 保护而重启到 recovery；同时补充事故说明与恢复方法。没有新增后端测试；此前 349 项结果仍来自 v0.1.4，v0.1.5–v0.1.7 均未完整重跑设备测试。真实 settings 写入 `Failed transaction` 仍是已知未修复问题。
+  - v0.1.8 增加小米系品牌硬保护，强制关闭 IMEI/MEID 属性轮换（不依赖旧配置里的值）；SN/Android ID 轮换保持可用。仍沿用既有测试结果，未在断联后的手机上重装/重跑。
 
 ## 目录与打包文件
 
 | 路径 | 用途 |
 |---|---|
-| `dist/antimark_guard-v0.1.7.zip` | 本地按真实仓库构建的包；正式下载请用 GitHub Release 附件（Actions 重新构建，校验和以 Release 内 `SHA256SUMS` 为准） |
+| `dist/antimark_guard-v0.1.8.zip` | 本地按真实仓库构建的包；正式下载请用 GitHub Release 附件（Actions 重新构建，校验和以 Release 内 `SHA256SUMS` 为准） |
 | `dist/SHA256SUMS` | 成品包 SHA-256 |
 | `module/module.prop` | 模块元数据 |
 | `module/customize.sh` | 恢复安装后被 KernelSU 设为 0644 的脚本执行位 |
@@ -129,7 +130,7 @@ IMEI/MEID 属性分组（写死在核心脚本中；不存在的属性自动跳�
 
 ## 安装与默认值
 
-1. 用 KernelSU / SukiSU / Magisk / APatch 管理器刷入本仓库 [v0.1.7 Release](https://github.com/JiejueAwA/AntiMark-Guard/releases/tag/v0.1.7) 页下载的 `antimark_guard-v0.1.7.zip`（或在 root adb shell 用 `/data/adb/ksud module install <zip路径>`）。
+1. 用 KernelSU / SukiSU / Magisk / APatch 管理器刷入本仓库 [v0.1.8 Release](https://github.com/JiejueAwA/AntiMark-Guard/releases/tag/v0.1.8) 页下载的 `antimark_guard-v0.1.8.zip`（或在 root adb shell 用 `/data/adb/ksud module install <zip路径>`）。
 2. 重启一次，让模块进入正式模块目录并使 `post-fs-data.sh` 可运行。
 3. 首次启动默认值：`packages.conf` 为空、`ENABLED=1`、`DRY_RUN=1`、`WATCH=0`、`SYSTEM_EXTRA_ENABLE=1`、`IDENTITY_ENABLE=0`。没有后台常驻 watcher，也不会自动删改任何东西。第一次手动 Action 只会初始化系统残留基线并报告无匹配（除非你之后添加了包和规则）。
 4. 状态目录 `/data/adb/antimark` 根专用（700），配置/历史/模板默认 600。已有配置、模板、规则、历史不会在升级时被覆盖（缺失文件才从模块模板补齐）。
@@ -287,7 +288,7 @@ SERIAL_SCHEME="auto"
 ```
 
 - `IDENTITY_ENABLE=1` 后，`boot` 会应用已保存的运行时属性覆盖；若没有 `identity.tsv`，会生成一组完整新标识符（开机模式会立即写入暂存的 Android ID 文件）。
-- `IDENTITY_ROTATE_IMEI` 默认 `0`（关闭 IMEI/MEID 属性轮换；在小米 10 Pro 上必须保持 0，开启会触发 recovery 重启）；`IDENTITY_ROTATE_ANDROID_ID=0` 可关闭 Android ID 暂存。
+- `IDENTITY_ROTATE_IMEI` 默认 `0`；小米系（Xiaomi/Redmi/POCO）设备运行时强制 `0`，写 `1` 也会被忽略（开启会触发 recovery 重启）；`IDENTITY_ROTATE_ANDROID_ID=0` 可关闭 Android ID 暂存。
 - `IDENTITY_ROTATE_CPUID=0` 可关闭 `ro.boot.cpuid`；`IDENTITY_ROTATE_SETTINGS_IDS=0` 可关闭旧式 Android ID、蓝牙地址和 UUID 类 settings 标识符。
 - `SERIAL_SCHEME` 默认 `auto`，可设为 `xiaomi`、`oplus`、`oplus_wiped`、`generic`；各模式规则见上文“SN / MEID 生成规则”。
 - `ANDROID_ID_PACKAGES="*"` 轮换 `settings_ssaid.xml` 中所有 16 位十六进制的应用行；也可以写包名列表（空格或逗号分隔），例如 `ANDROID_ID_PACKAGES="com.tencent.tmgp.sgame"`，仅改指定包。`userkey` 行和值长度不是 16 的行不会被选择。
@@ -376,7 +377,7 @@ SERIAL_SCHEME="auto"
 | `IDENTITY_ENABLE` | `0` | 是否启用设备标识符轮换/应用（与 `DRY_RUN` 独立） |
 | `IDENTITY_PROPS` | `"ro.serialno ro.boot.serialno ro.ril.oem.psno"` | 要轮换的 SN 属性（限于 SN 白名单，属性不存在则跳过；`ro.ril.oem.psno` 是 MIUI `*#06#` 的 S/N 来源） |
 | `IDENTITY_ROTATE_ON_CLEAN` | `1` | Action/watcher 文件清理成功后是否自动轮换；`0` 时仍可显式 `rotate-id` |
-| `IDENTITY_ROTATE_IMEI` | `0` | 新轮换是否包含 IMEI1/IMEI2/MEID 运行时属性组；默认关闭，小米 10 Pro 上开启会导致重启到 recovery |
+| `IDENTITY_ROTATE_IMEI` | `0` | 新轮换是否包含 IMEI1/IMEI2/MEID 运行时属性组；默认关闭，小米系硬保护会强制为 `0` |
 | `IDENTITY_ROTATE_ANDROID_ID` | `1` | 新轮换是否为选中包暂存新的 SSAID |
 | `IDENTITY_ROTATE_CPUID` | `1` | 新轮换是否包含 `ro.boot.cpuid` |
 | `IDENTITY_ROTATE_SETTINGS_IDS` | `1` | 新轮换是否包含实际存在且非 `null` 的旧式 Android ID、蓝牙地址和 UUID 类 settings 标识符 |

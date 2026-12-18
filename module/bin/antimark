@@ -4,7 +4,7 @@
 # never follow symlinks outside app data, never log identifier values.
 
 set -u
-VERSION="0.1.7"
+VERSION="0.1.8"
 PATH="/data/adb/ksu/bin:/data/adb/magisk:/data/adb/ap/bin:/data/adb/apd:/system/bin:/system/xbin:/vendor/bin:$PATH"
 export PATH
 
@@ -181,6 +181,21 @@ load_config() {
   case "$IDENTITY_ENABLE" in 0|1) ;; *) IDENTITY_ENABLE=0;; esac
   case "$IDENTITY_ROTATE_ON_CLEAN" in 0|1) ;; *) IDENTITY_ROTATE_ON_CLEAN=0;; esac
   case "$IDENTITY_ROTATE_IMEI" in 0|1) ;; *) IDENTITY_ROTATE_IMEI=0;; esac
+  # Xiaomi-family guard: on the tested Mi 10 Pro, overriding IMEI/MEID
+  # properties makes errimei_dev force a reboot to recovery at the next boot.
+  # SN rotation stays allowed. The env override exists only for synthetic/device
+  # tests that restore all runtime properties before any reboot.
+  if [ "$IDENTITY_ROTATE_IMEI" = 1 ] && [ "${ANTIMARK_TEST_ALLOW_XIAOMI_IMEI:-0}" != 1 ]; then
+    lcfg_brand=""
+    for lcfg_prop in ro.product.manufacturer ro.product.brand ro.product.vendor.manufacturer ro.product.odm.manufacturer; do
+      lcfg_brand="$lcfg_brand $(getprop "$lcfg_prop" 2>/dev/null || true)"
+    done
+    case "$(printf '%s' "$lcfg_brand" | tr 'A-Z' 'a-z')" in
+      *xiaomi*|*redmi*|*poco*)
+        IDENTITY_ROTATE_IMEI=0
+        logf "identity: Xiaomi-family guard disabled IMEI/MEID property rotation";;
+    esac
+  fi
   case "$IDENTITY_ROTATE_ANDROID_ID" in 0|1) ;; *) IDENTITY_ROTATE_ANDROID_ID=1;; esac
   case "$IDENTITY_ROTATE_CPUID" in 0|1) ;; *) IDENTITY_ROTATE_CPUID=1;; esac
   case "$IDENTITY_ROTATE_SETTINGS_IDS" in 0|1) ;; *) IDENTITY_ROTATE_SETTINGS_IDS=1;; esac

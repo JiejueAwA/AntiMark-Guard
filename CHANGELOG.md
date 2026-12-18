@@ -1,5 +1,10 @@
 # AntiMark Guard Changelog
 
+## v0.1.8
+
+- 新增小米系设备硬保护：检测到 `ro.product.*` 品牌为 Xiaomi/Redmi/POCO 时，即使 `config.conf` 写了 `IDENTITY_ROTATE_IMEI=1`，运行时也会强制设回 `0`，绝不覆盖 IMEI1/IMEI2/MEID 属性；SN（含 `ro.ril.oem.psno`）、Android ID 等仍按模板轮换。
+- 该保护是 v0.1.7“默认关闭”的进一步兜底，旧配置无需手动改 IMEI 开关。测试脚本仅通过内部环境变量 `ANTIMARK_TEST_ALLOW_XIAOMI_IMEI=1` 允许不重启的运行时测试。
+
 ## v0.1.7
 
 - **安全默认值**：`IDENTITY_ROTATE_IMEI` 改为 `0`。在小米 10 Pro 实测中，开启 IMEI/MEID 属性轮换后，下一次开机 modem 报 `CRITICAL_DATA_CHECK_FAILE`，`errimei_dev` 报 NV 校验失败并强制重启到 recovery；关闭身份覆盖并恢复原始 SSAID 后手机正常开机。
