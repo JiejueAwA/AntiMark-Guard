@@ -2,7 +2,8 @@
 
 一个**默认纯手动 Action、默认 dry-run、默认未绑定任何应用**的 KernelSU / Magisk / APatch 模块，包含三部分：
 
-项目仓库：<https://github.com/JiejueAwA/AntiMark-Guard>
+项目仓库：<https://github.com/JiejueAwA/AntiMark-Guard>  
+最新 Release：<https://github.com/JiejueAwA/AntiMark-Guard/releases/latest>
 
 1. **应用私有文件白名单清理**：按 `/data/adb/antimark/rules/<包名>.rules` 中的相对路径/glob 先备份、再删除；可恢复。
 2. **系统新增残留扫描**：对 `/data/mediadrm` 与 `/mnt/vendor/persist` 做“基线对比”，只清理基线之后新增的安全范围内的普通文件。
@@ -91,13 +92,13 @@ IMEI/MEID 属性分组（写死在核心脚本中；不存在的属性自动跳�
   - v0.1.2 成品包通过 `ksud` 安装到待激活目录验证：权限正确、默认 `action.sh` 对真实目录只初始化基线（`/data/mediadrm` 0 个文件；`/mnt/vendor/persist` 顶层 1 个普通文件 `wlan_mac.bin`）且报告 `nothing to clean`、默认 `service.sh` 立即退出且无 watcher、无备份；随后清理了模块占位目录、状态和临时文件。**本轮没有再次重启设备**，因此 v0.1.2 的 `post-fs-data` 实际开机时序未在真实重启中验证；`boot` 路径已在测试用合成目录中验证。
   - v0.1.3 参考外部分析脚本扩充了 `ro.boot.cpuid` 和 4 个 settings 标识符，同时保留本模块的格式校验、原子写入、去重和原值快照；成品包通过 `ksud` 安装到待激活目录验证了权限、11 个模板文件（10 个模板 + 说明）、默认 Action/Service 后已清理，未再次真实重启。当时由设备侧 195 项 identity 测试覆盖。
   - v0.1.4 按给定样例加入厂商 SN 规则：Xiaomi `{DEC:5}/{ALNUMU:9}`、欧加真原机样式 `3B{ALNUMU:14}`、欧加真格机 8 位样式 `{ALPHAU:5}{DEC:3}`、通用 `{HEX:8}`；MEID 改为 14 位纯数字。identity 测试扩展到 212 项（合计 349 项）并全部通过；成品包通过 `ksud` 待激活安装验证了权限、14 个模板文件（13 个模板 + 说明）及默认 Action/Service 后已清理，未再次真实重启。
-  - v0.1.5 仅增加 GitHub Release 更新源/发布工具链并提升版本号；清理与标识符行为未变，运行时测试沿用 v0.1.4 的 349 项通过结果（本轮设备未连接，未重跑最终 v0.1.5 的设备测试）。项目仓库已创建为 <https://github.com/JiejueAwA/AntiMark-Guard>，`dist/release/v0.1.5/` 已按该真实仓库地址生成；发布 v0.1.5 Release 后即可在线更新。
+  - v0.1.5 仅增加 GitHub Release 更新源/发布工具链并提升版本号；清理与标识符行为未变，运行时测试沿用 v0.1.4 的 349 项通过结果（本轮设备未连接，未重跑最终 v0.1.5 的设备测试）。v0.1.5 已通过 GitHub Actions 发布：<https://github.com/JiejueAwA/AntiMark-Guard/releases/tag/v0.1.5>；实测 `releases/latest/download/update.json` 返回 200 且指向该版本的 zip/changelog，远程 zip 的 24 个文件内容与本地构建一致（Actions 重打包的 zip SHA-256 为 `9c01633ae95243c609c67a96dea43107362e004e7fe1cacc35de0a36510f76a4`，以 Release 的 `SHA256SUMS` 为准）。
 
 ## 目录与打包文件
 
 | 路径 | 用途 |
 |---|---|
-| `dist/antimark_guard-v0.1.5.zip` | 可刷入预览包（含占位 updateJson；绑定真实仓库后由 release.py 重新生成到 `dist/release/<tag>/`） |
+| `dist/antimark_guard-v0.1.5.zip` | 本地按真实仓库构建的包；正式下载请用 GitHub Release 附件（Actions 重新构建，校验和以 Release 内 `SHA256SUMS` 为准） |
 | `dist/SHA256SUMS` | 成品包 SHA-256 |
 | `module/module.prop` | 模块元数据 |
 | `module/customize.sh` | 恢复安装后被 KernelSU 设为 0644 的脚本执行位 |
@@ -120,7 +121,7 @@ IMEI/MEID 属性分组（写死在核心脚本中；不存在的属性自动跳�
 
 ## 安装与默认值
 
-1. 用 KernelSU / SukiSU / Magisk / APatch 管理器刷入本仓库 Release 页下载的 `antimark_guard-v0.1.5.zip`（`dist/release/v0.1.5/` 是同一构建的发布附件；或在 root adb shell 用 `/data/adb/ksud module install <zip路径>`）。
+1. 用 KernelSU / SukiSU / Magisk / APatch 管理器刷入本仓库 [v0.1.5 Release](https://github.com/JiejueAwA/AntiMark-Guard/releases/tag/v0.1.5) 页下载的 `antimark_guard-v0.1.5.zip`（或在 root adb shell 用 `/data/adb/ksud module install <zip路径>`）。
 2. 重启一次，让模块进入正式模块目录并使 `post-fs-data.sh` 可运行。
 3. 首次启动默认值：`packages.conf` 为空、`ENABLED=1`、`DRY_RUN=1`、`WATCH=0`、`SYSTEM_EXTRA_ENABLE=1`、`IDENTITY_ENABLE=0`。没有后台常驻 watcher，也不会自动删改任何东西。第一次手动 Action 只会初始化系统残留基线并报告无匹配（除非你之后添加了包和规则）。
 4. 状态目录 `/data/adb/antimark` 根专用（700），配置/历史/模板默认 600。已有配置、模板、规则、历史不会在升级时被覆盖（缺失文件才从模块模板补齐）。
@@ -209,7 +210,7 @@ python tools/release.py --repo <owner>/<repo> --tag v0.1.5
 2. 在 GitHub 仓库页面 **Releases → Draft a new release**，Choose a tag 输入 `v0.1.5` 并创建；标题填 `AntiMark Guard v0.1.5`；把 `dist/release/v0.1.5/` 中 **全部 4 个文件**（zip、`update.json`、`changelog.md`、`SHA256SUMS`）拖进附件区；确认 **Publish release**。
 3. 在浏览器打开 `https://github.com/<owner>/<repo>/releases/latest/download/update.json`，应返回与本版本对应的 JSON。下载该 Release 的 zip 刷入手机；这个 zip 内的 `module.prop` 已带指向该仓库的 `updateJson`。
 
-> 项目仓库已创建：<https://github.com/JiejueAwA/AntiMark-Guard>。本工作区的 `dist/release/v0.1.5/` 已按该仓库地址生成；把附件发布到 Releases 后，这个 v0.1.5 zip 就能通过 `releases/latest/download/update.json` 获取后续更新。以下创建仓库/发布步骤保留作为重建或改名时的参考。
+> 项目仓库已创建并完成首个发布：<https://github.com/JiejueAwA/AntiMark-Guard/releases/tag/v0.1.5>。GitHub Actions 会根据源码重新构建 zip，所以其压缩字节/校验和可能与本工作区 `dist/release/v0.1.5/` 不同；**以 Release 页的 `SHA256SUMS` 为准**（两者未压缩文件内容一致）。以下创建仓库/发布步骤保留作为重建或改名时的参考。
 
 ### 下个版本怎么发
 
