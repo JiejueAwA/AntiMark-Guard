@@ -3,6 +3,7 @@
 ## v0.1.6
 
 - 模块作者字段改为 `d3Ck`。
+- 将 MIUI `*#06#` 显示的 S/N 来源 `ro.ril.oem.psno` 加入 SN 白名单与默认 `IDENTITY_PROPS`；它只影响该属性的显示，不改变 IMEI/MEID。
 - 明确系统显示边界：Action 会立即更新运行时属性与 settings 标识符，Android ID 在下次开机写入；重启后由开机脚本重新应用。
 - 拨号 `*#06#` 与设置里的 IMEI/MEID 来自电话服务/调制解调器，当前纯属性模块不会改变这些入口的显示；需要额外的 LSPosed/Zygisk TelephonyManager hook 才能尝试，本版本未包含该 hook。
 

@@ -40,7 +40,7 @@
 
 | 标识 | 本模块的处理 | 生效时间 | 边界 |
 |---|---|---|---|
-| SN | 覆盖 `ro.serialno`、`ro.boot.serialno`（以及若存在则 `vendor.gsm.serial`、`persist.radio.serialno`，由 `IDENTITY_PROPS` 选择）；默认按厂商选择小米/欧加真/通用模板 | `resetprop -n` 立即热覆盖；重启后由 `post-fs-data.sh` 重新应用 | 仅内存属性；不改硬件/分区/内核或 modem 真实序列号；不同厂商/系统版本接受格式可能不同 |
+| SN | 默认覆盖 `ro.serialno`、`ro.boot.serialno`、`ro.ril.oem.psno`（以及若存在则 `vendor.gsm.serial`、`persist.radio.serialno`，由 `IDENTITY_PROPS` 选择）；默认按厂商选择小米/欧加真/通用模板 | `resetprop -n` 立即热覆盖；重启后由 `post-fs-data.sh` 重新应用 | 仅内存属性；不改硬件/分区/内核或 modem 真实序列号；不同厂商/系统版本接受格式可能不同 |
 | IMEI / MEID | 用 `resetprop -n` 覆盖设备上存在的 3 组属性：9 个 IMEI1 属性、5 个 IMEI2 属性、4 个 MEID 属性 | 同 SN，热覆盖并开机重新应用 | **仅属性层尽力而为**；不写 EFS/modem/分区，不保证 `TelephonyManager`、RIL、基带返回的值改变；真正的物理 IMEI/MEID 不变；**不会因此改变系统设置页或 `*#06#` 显示的 IMEI/MEID** |
 | `ro.boot.cpuid` | 用 `resetprop -n` 覆盖 `ro.boot.cpuid`（测试机格式 `0x` + 8 位十六进制） | 热覆盖并开机重新应用 | 仅该属性；不改 `ro.build.id` / `ro.build.fingerprint` 等构建指纹 |
 | 每应用 Android ID | 修改 `/data/system/users/<uid>/settings_ssaid.xml` 中每个包的 SSAID 行（`value` 与 `defaultValue`） | **Action 先暂存，下次开机 `post-fs-data` 阶段写入，再由 Android 加载**；不是当前进程热更新 | 只对选择包生效；不修改 `settings_ssaid.xml` 的 `userkey` 行；测试时只在合成文件上验证，没有动真的系统 SSAID 文件 |
@@ -48,7 +48,7 @@
 | OAID / VAID 文件、`ad_aaid`、`gcbooster_uuid`、Widevine 等 | 不处理 | — | 测试机上 `ad_aaid` / `gcbooster_uuid` 为 `null`；OAID/VAID 持久化文件带二进制长度头，原分析脚本的直接写 16 字节方式会破坏格式，本模块不照搬 |
 
 > [!WARNING]
-> **设置页与 `*#06#` 的显示边界（v0.1.6 重点说明）**：拨号 `*#06#` 和系统“关于手机”里的 IMEI/MEID 通常由电话服务向调制解调器/基带查询，不是读取 `persist.radio.imei*`、`ro.ril.oem.*` 这些属性。因此本模块的 Action 即使已覆盖这些属性并重启，**`*#06#` 和设置里的 IMEI/MEID 仍会显示原机值**；这是现有纯 root 脚本模块的能力边界，不是 bug。若要那些入口显示假 IMEI，需要额外构建并启用 LSPosed/Zygisk 层来 hook `TelephonyManager`（而且通常必须覆盖电话/拨号器进程，单独 hook 设置页可能仍无效）；本版本**不包含**该 hook，也不会通过修改基带/EFS 改真实 IMEI。SN、Android ID 等若系统入口读取对应属性/SSAID，则重启后可能看到新值；不同 ColorOS/MIUI 版本的“序列号”来源可能不同，需实测确认。
+> **设置页与 `*#06#` 的显示边界（v0.1.6 重点说明）**：实测小米 10 Pro 的 `*#06#` 对话框里 S/N 来自属性 `ro.ril.oem.psno`（不是 `ro.serialno`）；v0.1.6 已把它加入默认 SN 属性组，所以 Action 后该属性的新值可被读取该属性的界面显示（是否需要重启取决于界面缓存，未在断联前完成验证）。但拨号 `*#06#` 和系统“关于手机”里的 **IMEI/MEID** 由电话服务向调制解调器/基带查询，不是读取 `persist.radio.imei*`、`ro.ril.oem.*` 这些属性。因此本模块的 Action 即使已覆盖这些属性并重启，**`*#06#` 和设置里的 IMEI/MEID 仍会显示原机值**；这是现有纯 root 脚本模块的能力边界，不是 bug。若要那些入口显示假 IMEI，需要额外构建并启用 LSPosed/Zygisk 层来 hook `TelephonyManager`（而且通常必须覆盖电话/拨号器进程，单独 hook 设置页可能仍无效）；本版本**不包含**该 hook，也不会通过修改基带/EFS 改真实 IMEI。SN、Android ID 等若系统入口读取对应属性/SSAID，则重启后可能看到新值；不同 ColorOS/MIUI 版本的“序列号”来源可能不同，需实测确认。magic mount 可以替换只读的 `build.prop`，但它仍只是改变系统属性，不会让电话服务返回假 IMEI。
 
 IMEI/MEID 属性分组（写死在核心脚本中；不存在的属性自动跳过）：
 
@@ -96,7 +96,7 @@ IMEI/MEID 属性分组（写死在核心脚本中；不存在的属性自动跳�
   - v0.1.3 参考外部分析脚本扩充了 `ro.boot.cpuid` 和 4 个 settings 标识符，同时保留本模块的格式校验、原子写入、去重和原值快照；成品包通过 `ksud` 安装到待激活目录验证了权限、11 个模板文件（10 个模板 + 说明）、默认 Action/Service 后已清理，未再次真实重启。当时由设备侧 195 项 identity 测试覆盖。
   - v0.1.4 按给定样例加入厂商 SN 规则：Xiaomi `{DEC:5}/{ALNUMU:9}`、欧加真原机样式 `3B{ALNUMU:14}`、欧加真格机 8 位样式 `{ALPHAU:5}{DEC:3}`、通用 `{HEX:8}`；MEID 改为 14 位纯数字。identity 测试扩展到 212 项（合计 349 项）并全部通过；成品包通过 `ksud` 待激活安装验证了权限、14 个模板文件（13 个模板 + 说明）及默认 Action/Service 后已清理，未再次真实重启。
   - v0.1.5 仅增加 GitHub Release 更新源/发布工具链并提升版本号；清理与标识符行为未变，运行时测试沿用 v0.1.4 的 349 项通过结果（本轮设备未连接，未重跑最终 v0.1.5 的设备测试）。v0.1.5 已通过 GitHub Actions 发布：<https://github.com/JiejueAwA/AntiMark-Guard/releases/tag/v0.1.5>；实测 `releases/latest/download/update.json` 返回 200 且指向该版本的 zip/changelog，远程 zip 的 24 个文件内容与本地构建一致（Actions 重打包的 zip SHA-256 为 `9c01633ae95243c609c67a96dea43107362e004e7fe1cacc35de0a36510f76a4`，以 Release 的 `SHA256SUMS` 为准）。
-  - v0.1.6 将作者改为 `d3Ck`，版本号/更新源升到 `v0.1.6` / `versionCode 7`；运行时行为未改，仍沿用 v0.1.4 的 349 项测试结果。此版本没有加入 `*#06#`/设置页 IMEI 的 LSPosed/Zygisk hook；新连接的 OnePlus PHP110 没有 root（`su` 不存在、`ro.debuggable=0`），未在其上刷装或测试，也未改动该手机。
+  - v0.1.6 将作者改为 `d3Ck`，版本号/更新源升到 `v0.1.6` / `versionCode 7`，并把 MIUI `*#06#` 实测的 S/N 来源属性 `ro.ril.oem.psno` 加入 SN 白名单与默认值。其余运行时行为沿用 v0.1.4 的 349 项测试结果；v0.1.6 未重跑设备测试（设备在验证中途被用户断联）。测试机上 Action 成功轮换了 21 个属性并暂存 36 行 Android ID，但发现真实 settings 写入返回 `Failed transaction`、尚未修复；当时也未执行 `identity-restore`，测试机的配置/身份/临时文件处于测试中间态，恢复步骤见交付说明。此版本没有加入 `*#06#`/设置页 IMEI 的 LSPosed/Zygisk hook；新连接的 OnePlus PHP110 没有 root（`su` 不存在、`ro.debuggable=0`），未在其上刷装或测试，也未改动该手机。
 
 ## 目录与打包文件
 
@@ -272,7 +272,7 @@ shared_prefs/some_marker.xml
 
 ```sh
 IDENTITY_ENABLE=1
-IDENTITY_PROPS="ro.serialno ro.boot.serialno"
+IDENTITY_PROPS="ro.serialno ro.boot.serialno ro.ril.oem.psno"
 IDENTITY_ROTATE_ON_CLEAN=1
 IDENTITY_ROTATE_IMEI=1
 IDENTITY_ROTATE_ANDROID_ID=1
@@ -370,7 +370,7 @@ SERIAL_SCHEME="auto"
 | `LOG_MAX_KB` | `512` | 日志超过此大小轮转为 `antimark.log.1` |
 | `SYSTEM_EXTRA_ENABLE` | `1` | 是否启用 `/data/mediadrm` 与 `/mnt/vendor/persist` 顶层的基线扫描 |
 | `IDENTITY_ENABLE` | `0` | 是否启用设备标识符轮换/应用（与 `DRY_RUN` 独立） |
-| `IDENTITY_PROPS` | `"ro.serialno ro.boot.serialno"` | 要轮换的 SN 属性（限于 SN 白名单，属性不存在则跳过） |
+| `IDENTITY_PROPS` | `"ro.serialno ro.boot.serialno ro.ril.oem.psno"` | 要轮换的 SN 属性（限于 SN 白名单，属性不存在则跳过；`ro.ril.oem.psno` 是 MIUI `*#06#` 的 S/N 来源） |
 | `IDENTITY_ROTATE_ON_CLEAN` | `1` | Action/watcher 文件清理成功后是否自动轮换；`0` 时仍可显式 `rotate-id` |
 | `IDENTITY_ROTATE_IMEI` | `1` | 新轮换是否包含 IMEI1/IMEI2/MEID 运行时属性组 |
 | `IDENTITY_ROTATE_ANDROID_ID` | `1` | 新轮换是否为选中包暂存新的 SSAID |
