@@ -1,0 +1,2 @@
+# MEID template (14 decimal digits, as specified for the target device classes).
+{DEC:14}

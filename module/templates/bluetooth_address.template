@@ -1,0 +1,2 @@
+# `settings secure bluetooth_address` template: colon-separated MAC-like string.
+{HEX:2}:{HEX:2}:{HEX:2}:{HEX:2}:{HEX:2}:{HEX:2}

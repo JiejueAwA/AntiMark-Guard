@@ -1,0 +1,3 @@
+# Generic/fallback SN template (used when SERIAL_SCHEME=generic or unknown brand).
+# Tokens: {HEX:n} {hex:n} {DEC:n} {ALNUM:n} {ALNUMU:n} {ALPHAU:n} {IMEI}
+{HEX:8}

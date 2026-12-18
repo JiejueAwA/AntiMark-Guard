@@ -1,0 +1,2 @@
+# Per-app SSAID template (16 hex characters). Lowercase for the default style.
+{hex:16}

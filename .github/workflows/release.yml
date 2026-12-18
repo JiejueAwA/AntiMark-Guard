@@ -1,0 +1,39 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: Build and prepare release assets
+        run: python tools/release.py --repo "${{ github.repository }}" --tag "${{ github.ref_name }}"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: AntiMark Guard ${{ github.ref_name }}
+          body_path: dist/release/${{ github.ref_name }}/changelog.md
+          files: |
+            dist/release/${{ github.ref_name }}/antimark_guard-*.zip
+            dist/release/${{ github.ref_name }}/update.json
+            dist/release/${{ github.ref_name }}/changelog.md
+            dist/release/${{ github.ref_name }}/SHA256SUMS
+          generate_release_notes: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

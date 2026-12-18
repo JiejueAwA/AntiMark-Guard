@@ -1,0 +1,2046 @@
+#!/system/bin/sh
+# AntiMark Guard core (KernelSU / Magisk / APatch compatible, POSIX shell)
+# Design goals: explicit targets only, dry-run by default, backup before delete,
+# never follow symlinks outside app data, never log identifier values.
+
+set -u
+VERSION="0.1.5"
+PATH="/data/adb/ksu/bin:/data/adb/magisk:/data/adb/ap/bin:/data/adb/apd:/system/bin:/system/xbin:/vendor/bin:$PATH"
+export PATH
+
+SCRIPT_DIR=$(cd "$(dirname "$0")" 2>/dev/null && pwd -P) || exit 1
+MODDIR=$(cd "$SCRIPT_DIR/.." 2>/dev/null && pwd -P) || exit 1
+STATE="${ANTIMARK_STATE_DIR:-/data/adb/antimark}"
+TEST_DATA_ROOT="${ANTIMARK_TEST_DATA_ROOT:-}"
+DATA_ROOT="${TEST_DATA_ROOT:-/data/user}"
+SYSTEM_USERS_ROOT="/data/system/users"
+MEDIADRM_DIR="/data/mediadrm"
+PERSIST_DIR="/mnt/vendor/persist"
+if [ -n "$TEST_DATA_ROOT" ]; then
+  if [ -n "${ANTIMARK_TEST_USERS_DIR:-}" ]; then SYSTEM_USERS_ROOT="${ANTIMARK_TEST_USERS_DIR}"; fi
+  if [ -n "${ANTIMARK_TEST_MEDIADRM_DIR:-}" ]; then MEDIADRM_DIR="${ANTIMARK_TEST_MEDIADRM_DIR}"; fi
+  if [ -n "${ANTIMARK_TEST_PERSIST_DIR:-}" ]; then PERSIST_DIR="${ANTIMARK_TEST_PERSIST_DIR}"; fi
+fi
+
+case "$STATE" in /*) ;; *) echo "antimark: STATE must be absolute" >&2; exit 1;; esac
+case "$DATA_ROOT" in /*) ;; *) echo "antimark: DATA_ROOT must be absolute" >&2; exit 1;; esac
+
+LOG_DIR="$STATE/logs"
+LOG_FILE="$LOG_DIR/antimark.log"
+RUN_DIR="$STATE/run"
+BACKUP_DIR="$STATE/backups"
+RULE_DIR="$STATE/rules"
+CFG_FILE="$STATE/config.conf"
+PKG_FILE="$STATE/packages.conf"
+RUN_LOCK="$RUN_DIR/run.lock"
+WATCH_LOCK="$RUN_DIR/watcher.lock"
+IDENTITY_FILE="$STATE/identity.tsv"
+ORIG_FILE="$STATE/original_identity.tsv"
+ORIG_SETTINGS_FILE="$STATE/original_settings.tsv"
+TEMPLATE_DIR="$STATE/templates"
+IDENTITY_DIR="$STATE/identities"
+BATCH_DIR="$IDENTITY_DIR/batches"
+ORIG_SSAID_DIR="$IDENTITY_DIR/original_ssaid"
+HISTORY_FILE="$IDENTITY_DIR/history.tsv"
+PENDING_SSAID_FILE="$IDENTITY_DIR/pending_android_id.tsv"
+SSAID_LAST_APPLIED="$IDENTITY_DIR/android_id_applied_at.txt"
+BASELINE_DIR="$STATE/baseline"
+SN_ALLOWED_PROPS="ro.serialno ro.boot.serialno vendor.gsm.serial persist.radio.serialno"
+IMEI1_PROPS="persist.radio.imei persist.radio.imei1 persist.vendor.radio.imei persist.vendor.radio.imei1 ro.ril.oem.imei ro.ril.oem.imei1 ro.vendor.oem.imei ro.vendor.oem.imei1 ro.ril.miui.imei0"
+IMEI2_PROPS="persist.radio.imei2 persist.vendor.radio.imei2 ro.ril.oem.imei2 ro.vendor.oem.imei2 ro.ril.miui.imei1"
+MEID_PROPS="persist.radio.meid persist.vendor.radio.meid ro.ril.oem.meid ro.vendor.oem.meid"
+CPUID_PROPS="ro.boot.cpuid"
+ALLOWED_ID_PROPS="$SN_ALLOWED_PROPS $IMEI1_PROPS $IMEI2_PROPS $MEID_PROPS $CPUID_PROPS"
+
+# Overridable defaults. config.conf is sourced after these are set.
+ENABLED=1
+DRY_RUN=1
+WATCH=0
+WATCH_INTERVAL=10
+AFTER_EXIT_DELAY=8
+MAX_BACKUP_KB=65536
+MAX_BACKUP_ENTRIES=1000
+LOG_MAX_KB=512
+SYSTEM_EXTRA_ENABLE=1
+IDENTITY_ENABLE=0
+IDENTITY_PROPS="ro.serialno ro.boot.serialno"
+IDENTITY_ROTATE_ON_CLEAN=1
+IDENTITY_ROTATE_IMEI=1
+IDENTITY_ROTATE_ANDROID_ID=1
+IDENTITY_ROTATE_CPUID=1
+IDENTITY_ROTATE_SETTINGS_IDS=1
+ANDROID_ID_PACKAGES="*"
+SERIAL_SCHEME="auto"
+PKGS=""
+LAST_CANDIDATES=0
+LAST_BACKUP_ID=""
+LAST_DELETED=0
+LAST_FAILED=0
+TRIGGER=""
+LAST_RC=0
+
+is_uint() {
+  case "$1" in ''|*[!0-9]*) return 1;; *) return 0;; esac
+}
+
+valid_pkg() {
+  case "$1" in
+    ''|.*|*.|*..*|*[!A-Za-z0-9_.]*) return 1;;
+    *.*) return 0;;
+    *) return 1;;
+  esac
+}
+
+valid_rule() {
+  r=$1
+  case "$r" in ''|/*|*/) return 1;; esac
+  case "/$r/" in *'/../'*|*'/./'*) return 1;; esac
+  case "$r" in */*) ;; *) return 1;; esac
+  first=${r%%/*}
+  case "$first" in *'*'*|*'?'*|*'['*) return 1;; esac
+  return 0
+}
+
+safe_rel() {
+  case "$1" in ''|/*|*/|*'	'*) return 1;; esac
+  case "/$1/" in *'/../'*|*'/./'*) return 1;; esac
+  return 0
+}
+
+logf() {
+  # File-only logging for functions whose stdout is captured.
+  [ -d "$LOG_DIR" ] || return 0
+  printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG_FILE" 2>/dev/null || true
+}
+
+log() {
+  logf "$@"
+  printf '%s\n' "$*"
+}
+
+read_packages() {
+  [ -f "$PKG_FILE" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=$(printf '%s' "$line" | tr -d '\r')
+    case "$line" in ''|'#'*) continue;; esac
+    if valid_pkg "$line"; then
+      printf '%s\n' "$line"
+    else
+      logf "config: ignored invalid package line: $line"
+    fi
+  done < "$PKG_FILE"
+}
+
+init_state() {
+  umask 077
+  mkdir -p "$STATE" "$LOG_DIR" "$RUN_DIR" "$BACKUP_DIR" "$RULE_DIR" "$TEMPLATE_DIR" "$IDENTITY_DIR" "$BATCH_DIR" "$ORIG_SSAID_DIR" "$BASELINE_DIR" "$STATE/run/watch" 2>/dev/null || {
+    echo "antimark: cannot create state directory: $STATE" >&2
+    return 1
+  }
+  chmod 700 "$STATE" 2>/dev/null || true
+  if [ ! -f "$CFG_FILE" ]; then
+    cp "$MODDIR/config.example.conf" "$CFG_FILE" || return 1
+  fi
+  if [ ! -f "$PKG_FILE" ]; then
+    cp "$MODDIR/packages.example.conf" "$PKG_FILE" || return 1
+  fi
+  for tpl_name in serial.template serial_xiaomi.template serial_oplus.template serial_oplus_wiped.template imei1.template imei2.template meid.template android_id.template cpuid.template android_id_legacy.template bluetooth_address.template extm_uuid.template key_mqs_uuid.template README.txt; do
+    if [ ! -f "$TEMPLATE_DIR/$tpl_name" ] && [ -f "$MODDIR/templates/$tpl_name" ]; then
+      cp "$MODDIR/templates/$tpl_name" "$TEMPLATE_DIR/$tpl_name" || return 1
+    fi
+  done
+  return 0
+}
+
+load_config() {
+  ENABLED=1
+  DRY_RUN=1
+  WATCH=0
+  WATCH_INTERVAL=10
+  AFTER_EXIT_DELAY=8
+  MAX_BACKUP_KB=65536
+  MAX_BACKUP_ENTRIES=1000
+  LOG_MAX_KB=512
+  SYSTEM_EXTRA_ENABLE=1
+  IDENTITY_ENABLE=0
+  IDENTITY_PROPS="ro.serialno ro.boot.serialno"
+  IDENTITY_ROTATE_ON_CLEAN=1
+  IDENTITY_ROTATE_IMEI=1
+  IDENTITY_ROTATE_ANDROID_ID=1
+  IDENTITY_ROTATE_CPUID=1
+  IDENTITY_ROTATE_SETTINGS_IDS=1
+  ANDROID_ID_PACKAGES="*"
+  SERIAL_SCHEME="auto"
+  if [ -f "$CFG_FILE" ]; then
+    . "$CFG_FILE" || logf "config: source returned an error; using available values"
+  fi
+  case "$ENABLED" in 0|1) ;; *) ENABLED=0;; esac
+  case "$DRY_RUN" in 0|1) ;; *) DRY_RUN=1;; esac
+  case "$WATCH" in 0|1) ;; *) WATCH=0;; esac
+  case "$SYSTEM_EXTRA_ENABLE" in 0|1) ;; *) SYSTEM_EXTRA_ENABLE=1;; esac
+  case "$IDENTITY_ENABLE" in 0|1) ;; *) IDENTITY_ENABLE=0;; esac
+  case "$IDENTITY_ROTATE_ON_CLEAN" in 0|1) ;; *) IDENTITY_ROTATE_ON_CLEAN=0;; esac
+  case "$IDENTITY_ROTATE_IMEI" in 0|1) ;; *) IDENTITY_ROTATE_IMEI=1;; esac
+  case "$IDENTITY_ROTATE_ANDROID_ID" in 0|1) ;; *) IDENTITY_ROTATE_ANDROID_ID=1;; esac
+  case "$IDENTITY_ROTATE_CPUID" in 0|1) ;; *) IDENTITY_ROTATE_CPUID=1;; esac
+  case "$IDENTITY_ROTATE_SETTINGS_IDS" in 0|1) ;; *) IDENTITY_ROTATE_SETTINGS_IDS=1;; esac
+  [ -n "$ANDROID_ID_PACKAGES" ] || ANDROID_ID_PACKAGES="*"
+  if ! is_uint "$WATCH_INTERVAL" || [ "$WATCH_INTERVAL" -lt 2 ]; then WATCH_INTERVAL=10; fi
+  if [ "$WATCH_INTERVAL" -gt 3600 ]; then WATCH_INTERVAL=3600; fi
+  if ! is_uint "$AFTER_EXIT_DELAY" || [ "$AFTER_EXIT_DELAY" -lt 0 ]; then AFTER_EXIT_DELAY=8; fi
+  if [ "$AFTER_EXIT_DELAY" -gt 300 ]; then AFTER_EXIT_DELAY=300; fi
+  if ! is_uint "$MAX_BACKUP_KB"; then MAX_BACKUP_KB=65536; fi
+  if ! is_uint "$MAX_BACKUP_ENTRIES" || [ "$MAX_BACKUP_ENTRIES" -lt 1 ]; then MAX_BACKUP_ENTRIES=1000; fi
+  if ! is_uint "$LOG_MAX_KB" || [ "$LOG_MAX_KB" -lt 16 ]; then LOG_MAX_KB=512; fi
+  PKGS=$(read_packages)
+}
+
+rotate_log_if_needed() {
+  [ -f "$LOG_FILE" ] || return 0
+  size=$(wc -c < "$LOG_FILE" 2>/dev/null | tr -d ' ')
+  case "$size" in ''|*[!0-9]*) return 0;; esac
+  if [ "$size" -gt $((LOG_MAX_KB * 1024)) ]; then
+    mv -f "$LOG_FILE" "$LOG_FILE.1" 2>/dev/null || true
+  fi
+}
+
+ensure_ready() {
+  init_state || return 1
+  load_config
+  rotate_log_if_needed
+  return 0
+}
+
+find_resetprop() {
+  rp=$(command -v resetprop 2>/dev/null || true)
+  if [ -n "$rp" ] && [ -x "$rp" ]; then
+    printf '%s\n' "$rp"
+    return 0
+  fi
+  for rp in /data/adb/ksu/bin/resetprop /data/adb/magisk/resetprop /data/adb/ap/bin/resetprop /data/adb/apd/resetprop; do
+    if [ -x "$rp" ]; then
+      printf '%s\n' "$rp"
+      return 0
+    fi
+  done
+  return 1
+}
+
+pkg_running() {
+  p=$1
+  if [ -n "$TEST_DATA_ROOT" ]; then
+    if [ -n "${ANTIMARK_TEST_FORCE_RUNNING:-}" ]; then
+      case " $ANTIMARK_TEST_FORCE_RUNNING " in *" $p "*) return 0;; esac
+    fi
+    if [ -n "${ANTIMARK_TEST_RUNNING_FILE:-}" ] && [ -f "$ANTIMARK_TEST_RUNNING_FILE" ] && grep -qx "$p" "$ANTIMARK_TEST_RUNNING_FILE" 2>/dev/null; then
+      return 0
+    fi
+  fi
+  if command -v pgrep >/dev/null 2>&1; then
+    # One process spawn matches the full command line. Requiring the package
+    # name at the start avoids matching our own CLI arguments or grep.
+    pat=$(printf '%s' "$p" | sed 's/[.]/[.]/g')
+    if pgrep -f "^${pat}(:| |\$)" >/dev/null 2>&1; then return 0; fi
+    return 1
+  fi
+  # Fallback for unusual systems without pgrep.
+  for d in /proc/[0-9]*; do
+    [ -r "$d/cmdline" ] || continue
+    cmd=$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null || true)
+    [ -n "$cmd" ] || continue
+    first=${cmd%% *}
+    case "$first" in "$p"|"$p":*) return 0;; esac
+  done
+  return 1
+}
+
+any_pkg_running() {
+  for p in $PKGS; do
+    if pkg_running "$p"; then return 0; fi
+  done
+  return 1
+}
+
+acquire_run_lock() {
+  mkdir -p "$RUN_DIR" 2>/dev/null || return 1
+  if mkdir "$RUN_LOCK" 2>/dev/null; then
+    printf '%s\n' "$$" > "$RUN_LOCK/pid"
+    return 0
+  fi
+  old=$(cat "$RUN_LOCK/pid" 2>/dev/null || true)
+  if is_uint "$old" && [ "$old" -gt 1 ] && kill -0 "$old" 2>/dev/null; then
+    logf "lock: another operation is running (pid $old)"
+    return 1
+  fi
+  rm -rf "$RUN_LOCK" 2>/dev/null || true
+  mkdir "$RUN_LOCK" 2>/dev/null || return 1
+  printf '%s\n' "$$" > "$RUN_LOCK/pid"
+  return 0
+}
+
+release_run_lock() {
+  rm -rf "$RUN_LOCK" 2>/dev/null || true
+}
+
+write_summary() {
+  [ -d "$STATE" ] || return 0
+  { printf '%s trigger=%s rc=%s candidates=%s backup=%s deleted=%s failed=%s dry_run=%s\n' \
+      "$(date '+%Y-%m-%d %H:%M:%S')" "${TRIGGER:-none}" "${LAST_RC:-0}" "${LAST_CANDIDATES:-0}" \
+      "${LAST_BACKUP_ID:-none}" "${LAST_DELETED:-0}" "${LAST_FAILED:-0}" "${DRY_RUN:-1}" > "$STATE/last_action.txt"; } 2>/dev/null || true
+  chmod 600 "$STATE/last_action.txt" 2>/dev/null || true
+}
+
+# ---------- cleanup engine ----------
+
+snapshot_regular_files() {
+  local srf_root srf_mode
+  srf_root=$1
+  srf_mode=$2
+  [ -d "$srf_root" ] || return 0
+  if [ "$srf_mode" = top ]; then
+    find "$srf_root" -maxdepth 1 -type f -print 2>/dev/null | LC_ALL=C sort
+  else
+    find "$srf_root" -type f -print 2>/dev/null | LC_ALL=C sort
+  fi
+}
+
+add_system_extra_tree() {
+  local tmp=$1 root=$2 bname=$3 spkg=$4 depth_mode=$5
+  local root_real basefile cur newlist key raw file rel real n
+  [ -d "$root" ] || return 0
+  root_real=$(cd "$root" 2>/dev/null && pwd -P) || return 0
+  basefile="$BASELINE_DIR/$bname"
+  cur="$tmp/sys_cur.$spkg"
+  snapshot_regular_files "$root_real" "$depth_mode" > "$cur" || return 0
+  if [ ! -f "$basefile" ]; then
+    if ! cp "$cur" "$basefile" 2>/dev/null; then
+      log "system-extra: cannot initialize baseline for $root_real; skipped"
+      return 0
+    fi
+    chmod 600 "$basefile" 2>/dev/null || true
+    n=$(wc -l < "$cur" 2>/dev/null | tr -d ' ')
+    log "system-extra: baseline initialized for $root_real (${n:-0} regular file(s)); existing files stay protected, next Action can clean new files"
+    return 0
+  fi
+  newlist="$tmp/sys_new.$spkg"
+  if ! comm -13 "$basefile" "$cur" > "$newlist" 2>/dev/null; then
+    log "system-extra: baseline diff failed for $root_real; skipped"
+    return 0
+  fi
+  key="sys.$spkg"
+  raw="$tmp/sysraw.$spkg"
+  : > "$raw"
+  while IFS= read -r file || [ -n "$file" ]; do
+    [ -n "$file" ] || continue
+    case "$file" in "$root_real"/*) ;; *) continue;; esac
+    rel=${file#"$root_real"/}
+    [ -n "$rel" ] || continue
+    case "$rel" in *'	'*|*'
+'*) continue;; esac
+    [ -L "$file" ] && continue
+    [ -f "$file" ] || continue
+    # A new top-level wlan_mac.bin is never treated as game residue.
+    if [ "$bname" = "persist_top.list" ] && [ "$rel" = "wlan_mac.bin" ]; then continue; fi
+    real=$(readlink -f "$file" 2>/dev/null || true)
+    case "$real" in "$root_real"/*) printf '%s\n' "$rel" >> "$raw";; esac
+  done < "$newlist"
+  if [ -s "$raw" ]; then
+    sort -u "$raw" > "$tmp/final.$key"
+    printf '%s\t%s\t%s\t%s\n' "$key" "sys" "$spkg" "$root_real" >> "$tmp/bases.tsv"
+  fi
+}
+
+system_extra_add_candidates() {
+  local tmp=$1
+  [ "$SYSTEM_EXTRA_ENABLE" = 1 ] || return 0
+  # /data/mediadrm: only regular files new since baseline (observed empty).
+  add_system_extra_tree "$tmp" "$MEDIADRM_DIR" "mediadrm.list" "__mediadrm" all
+  # /mnt/vendor/persist: ONLY new regular files directly in the top level.
+  # Subdirectories contain calibration, fingerprint/payment/DRM keys, etc. and
+  # are never traversed or deleted by this scanner.
+  add_system_extra_tree "$tmp" "$PERSIST_DIR" "persist_top.list" "__persist" top
+}
+
+cleanup_run() {
+  trig=$1
+  tmp=$(mktemp -d "$RUN_DIR/clean.XXXXXX" 2>/dev/null) || { log "cleanup: cannot create temp directory"; return 1; }
+  : > "$tmp/bases.tsv" || { rm -rf "$tmp"; return 1; }
+
+  for pkg in $PKGS; do
+    rulefile="$RULE_DIR/$pkg.rules"
+    if [ ! -f "$rulefile" ]; then
+      log "cleanup: no rules file for $pkg (skipped)"
+      continue
+    fi
+    for udir in "$DATA_ROOT"/[0-9]*; do
+      [ -d "$udir/$pkg" ] || continue
+      base=$(cd "$udir/$pkg" 2>/dev/null && pwd -P) || continue
+      user=${udir##*/}
+      key="${user}.${pkg}"
+      raw="$tmp/raw.$key"
+      : > "$raw" || continue
+      while IFS= read -r rule || [ -n "$rule" ]; do
+        rule=$(printf '%s' "$rule" | tr -d '\r')
+        case "$rule" in ''|'#'*) continue;; esac
+        if ! valid_rule "$rule"; then
+          log "cleanup: skipped invalid rule for $pkg: $rule"
+          continue
+        fi
+        : > "$tmp/expand"
+        (
+          cd "$base" || exit 1
+          IFS='
+'
+          for m in $rule; do
+            [ -n "$m" ] || continue
+            case "/$m/" in *'/./'*|*'/../'*) continue;; esac
+            if [ -e "$m" ] || [ -L "$m" ]; then printf '%s\n' "$m"; fi
+          done
+        ) > "$tmp/expand"
+        while IFS= read -r rel || [ -n "$rel" ]; do
+          [ -n "$rel" ] || continue
+          case "$rel" in *'	'*) log "cleanup: skipped tab-containing path for $pkg"; continue;; esac
+          full="$base/$rel"
+          if [ -L "$full" ]; then
+            log "cleanup: skipped symlink for $pkg/$rel"
+            continue
+          fi
+          real=$(readlink -f "$full" 2>/dev/null || true)
+          case "$real" in
+            "$base"/*) ;;
+            *) log "cleanup: skipped path outside app data for $pkg/$rel"; continue;;
+          esac
+          printf '%s\n' "$rel" >> "$raw"
+        done < "$tmp/expand"
+      done < "$rulefile"
+      [ -s "$raw" ] || continue
+      sort -u "$raw" > "$tmp/sorted"
+      rawfinal="$tmp/final.$key"
+      : > "$rawfinal"
+      lastdir=""
+      while IFS= read -r rel; do
+        if [ -n "$lastdir" ]; then
+          case "$rel" in "$lastdir"/*) continue;; esac
+        fi
+        printf '%s\n' "$rel" >> "$rawfinal"
+        if [ -d "$base/$rel" ] && [ ! -L "$base/$rel" ]; then lastdir="$rel"; fi
+      done < "$tmp/sorted"
+      if [ -s "$rawfinal" ]; then
+        printf '%s\t%s\t%s\t%s\n' "$key" "$user" "$pkg" "$base" >> "$tmp/bases.tsv"
+      fi
+    done
+  done
+
+  system_extra_add_candidates "$tmp"
+
+  if [ ! -s "$tmp/bases.tsv" ]; then
+    log "cleanup: nothing to clean (no matching files)"
+    LAST_CANDIDATES=0
+    rm -rf "$tmp"
+    return 0
+  fi
+
+  total_entries=0
+  total_kb=0
+  while IFS='	' read -r key user pkg base; do
+    [ -n "$key" ] || continue
+    n=$(wc -l < "$tmp/final.$key" 2>/dev/null | tr -d ' ')
+    is_uint "$n" || n=0
+    total_entries=$((total_entries + n))
+    while IFS= read -r rel; do
+      kb=$(du -sk "$base/$rel" 2>/dev/null | awk 'NR==1{print $1}')
+      is_uint "$kb" || kb=0
+      total_kb=$((total_kb + kb))
+      if [ "$DRY_RUN" = 1 ]; then
+        if [ "$user" = sys ]; then
+          log "dry-run: would clean system-extra $pkg $rel (${kb} KiB)"
+        else
+          log "dry-run: would clean $pkg [user $user] $rel (${kb} KiB)"
+        fi
+      fi
+    done < "$tmp/final.$key"
+  done < "$tmp/bases.tsv"
+
+  if [ "$total_entries" -gt "$MAX_BACKUP_ENTRIES" ] || [ "$total_kb" -gt "$MAX_BACKUP_KB" ]; then
+    log "cleanup: ABORTED before any change: $total_entries entries / ${total_kb} KiB exceeds limit ($MAX_BACKUP_ENTRIES / $MAX_BACKUP_KB KiB)"
+    rm -rf "$tmp"
+    return 1
+  fi
+
+  if [ "$DRY_RUN" = 1 ]; then
+    log "cleanup: dry-run found $total_entries match(es), about ${total_kb} KiB; nothing was changed"
+    LAST_CANDIDATES=$total_entries
+    rm -rf "$tmp"
+    return 0
+  fi
+
+  staging=$(mktemp -d "$BACKUP_DIR/.staging.XXXXXX" 2>/dev/null) || {
+    log "cleanup: cannot create backup staging directory"
+    rm -rf "$tmp"
+    return 1
+  }
+  if ! mkdir -p "$staging/files" || ! cp "$tmp/bases.tsv" "$staging/bases.tsv" || ! : > "$staging/manifest.tsv"; then
+    log "cleanup: cannot initialize backup staging"
+    rm -rf "$staging" "$tmp"
+    return 1
+  fi
+
+  copy_failed=0
+  while IFS='	' read -r key user pkg base; do
+    [ -n "$key" ] || continue
+    while IFS= read -r rel; do
+      src="$base/$rel"
+      dst="$staging/files/$key/$rel"
+      if ! mkdir -p "$(dirname "$dst")"; then copy_failed=1; break; fi
+      owner=$(stat -c '%u:%g' "$src" 2>/dev/null || true)
+      case "$owner" in [0-9]*:[0-9]*) ;; *) copy_failed=1; break;; esac
+      if ! cp -a "$src" "$dst" 2>/dev/null; then
+        log "cleanup: backup copy failed for $pkg/$rel"
+        copy_failed=1
+        break
+      fi
+      if ! printf '%s\t%s\t%s\n' "$key" "$rel" "$owner" >> "$staging/manifest.tsv"; then
+        copy_failed=1
+        break
+      fi
+    done < "$tmp/final.$key"
+    [ "$copy_failed" = 0 ] || break
+  done < "$tmp/bases.tsv"
+
+  if [ "$copy_failed" != 0 ]; then
+    log "cleanup: backup could not be completed; aborting before any deletion"
+    rm -rf "$staging" "$tmp"
+    return 1
+  fi
+
+  backup_id="$(date -u +%Y%m%dT%H%M%SZ)-$$"
+  final="$BACKUP_DIR/$backup_id"
+  if [ -e "$final" ]; then backup_id="${backup_id}-2"; final="$BACKUP_DIR/$backup_id"; fi
+  if ! mv "$staging" "$final" 2>/dev/null; then
+    log "cleanup: cannot commit backup; aborting before any deletion"
+    rm -rf "$staging" "$tmp"
+    return 1
+  fi
+  chmod 700 "$final" 2>/dev/null || true
+
+  deleted=0
+  failed=0
+  while IFS='	' read -r key user pkg base; do
+    [ -n "$key" ] || continue
+    while IFS= read -r rel; do
+      if rm -rf "$base/$rel" 2>/dev/null; then
+        deleted=$((deleted + 1))
+      else
+        failed=$((failed + 1))
+        if [ "$user" = sys ]; then
+          log "cleanup: failed to remove system-extra $pkg $rel (backup kept)"
+        else
+          log "cleanup: failed to remove $pkg [user $user] $rel (backup kept)"
+        fi
+      fi
+    done < "$tmp/final.$key"
+  done < "$tmp/bases.tsv"
+
+  LAST_CANDIDATES=$total_entries
+  LAST_BACKUP_ID=$backup_id
+  LAST_DELETED=$deleted
+  LAST_FAILED=$failed
+  log "cleanup: removed $deleted item(s); failed=$failed; backup=$backup_id; entries=$total_entries; about ${total_kb} KiB"
+  rm -rf "$tmp"
+  [ "$failed" -eq 0 ]
+}
+
+# ---------- identifier templates, history and runtime overlays ----------
+
+is_digit_string() {
+  case "$1" in ''|*[!0-9]*) return 1;; *) return 0;; esac
+}
+
+is_hex_string() {
+  case "$1" in ''|*[!0-9A-Fa-f]*) return 1;; *) return 0;; esac
+}
+
+luhn_check_digit() {
+  printf '%s' "$1" | awk '{ n=length($0); sum=0; for (i=n; i>=1; i--) { d=substr($0,i,1)+0; if ((n-i)%2==0) { d*=2; if (d>9) d-=9 } sum+=d } printf "%d\n", (10-(sum%10))%10 }'
+}
+
+luhn_valid() {
+  local lv_num lv_body lv_check
+  lv_num=$1
+  is_digit_string "$lv_num" || return 1
+  [ "${#lv_num}" -eq 15 ] || return 1
+  lv_body=${lv_num%?}
+  lv_check=${lv_num#"$lv_body"}
+  [ "$(luhn_check_digit "$lv_body")" = "$lv_check" ]
+}
+
+valid_id_value() {
+  local viv_kind viv_val
+  viv_kind=$1
+  viv_val=$2
+  [ -n "$viv_val" ] || return 1
+  case "$viv_kind" in
+    sn)
+      [ "${#viv_val}" -ge 1 ] && [ "${#viv_val}" -le 64 ] || return 1
+      case "$viv_val" in *[!A-Za-z0-9._/-]*) return 1;; esac
+      return 0;;
+    imei) luhn_valid "$viv_val";;
+    meid)
+      [ "${#viv_val}" -eq 14 ] || return 1
+      is_digit_string "$viv_val";;
+    android_id)
+      [ "${#viv_val}" -eq 16 ] || return 1
+      [ "$viv_val" != "0000000000000000" ] || return 1
+      is_hex_string "$viv_val";;
+    cpuid)
+      printf '%s' "$viv_val" | grep -Eq '^0x[0-9A-Fa-f]{8}$';;
+    mac)
+      printf '%s' "$viv_val" | grep -Eq '^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$';;
+    uuid)
+      printf '%s' "$viv_val" | grep -Eq '^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$';;
+    *) return 1;;
+  esac
+}
+
+prop_kind() {
+  case " $SN_ALLOWED_PROPS " in *" $1 "*) echo sn; return 0;; esac
+  case " $IMEI1_PROPS $IMEI2_PROPS " in *" $1 "*) echo imei; return 0;; esac
+  case " $MEID_PROPS " in *" $1 "*) echo meid; return 0;; esac
+  case " $CPUID_PROPS " in *" $1 "*) echo cpuid; return 0;; esac
+  return 1
+}
+
+orig_of_prop() {
+  awk -F '\t' -v p="$2" '$1==p { print $2; exit }' "$1"
+}
+
+find_settings_cmd() {
+  if [ -n "$TEST_DATA_ROOT" ] && [ -n "${ANTIMARK_TEST_SETTINGS_CMD:-}" ] && [ -x "$ANTIMARK_TEST_SETTINGS_CMD" ]; then
+    printf '%s\n' "$ANTIMARK_TEST_SETTINGS_CMD"
+    return 0
+  fi
+  local fsc_cmd
+  fsc_cmd=$(command -v settings 2>/dev/null || true)
+  [ -n "$fsc_cmd" ] || fsc_cmd=/system/bin/settings
+  [ -x "$fsc_cmd" ] && { printf '%s\n' "$fsc_cmd"; return 0; }
+  return 1
+}
+
+settings_get_value() {
+  local sgv_bin sgv_ns sgv_key
+  sgv_bin=$1
+  sgv_ns=$2
+  sgv_key=$3
+  "$sgv_bin" get "$sgv_ns" "$sgv_key" 2>/dev/null | tr -d '\r\n'
+}
+
+settings_put_verify() {
+  local spvv_bin spvv_ns spvv_key spvv_val spvv_now
+  spvv_bin=$1
+  spvv_ns=$2
+  spvv_key=$3
+  spvv_val=$4
+  "$spvv_bin" put "$spvv_ns" "$spvv_key" "$spvv_val" >/dev/null 2>&1 || return 1
+  spvv_now=$(settings_get_value "$spvv_bin" "$spvv_ns" "$spvv_key")
+  [ "$spvv_now" = "$spvv_val" ]
+}
+
+rand_hex() {
+  local rh_n rh_mode rh_bytes rh_raw
+  rh_n=$1
+  rh_mode=$2
+  rh_bytes=$(( (rh_n + 1) / 2 ))
+  rh_raw=$(head -c "$rh_bytes" /dev/urandom 2>/dev/null | od -An -tx1 -v 2>/dev/null | tr -d ' \t\r\n')
+  case "$rh_raw" in ''|*[!0-9a-fA-F]*) return 1;; esac
+  [ "${#rh_raw}" -ge "$rh_n" ] || return 1
+  rh_raw=$(printf '%s' "$rh_raw" | cut -c1-"$rh_n")
+  if [ "$rh_mode" = lower ]; then
+    printf '%s' "$rh_raw" | tr 'A-F' 'a-f'
+  else
+    printf '%s' "$rh_raw" | tr 'a-f' 'A-F'
+  fi
+  printf '\n'
+}
+
+rand_dec() {
+  local rd_n rd_raw
+  rd_n=$1
+  rd_raw=$(head -c "$rd_n" /dev/urandom 2>/dev/null | od -An -tu1 -v 2>/dev/null | awk -v n="$rd_n" 'BEGIN { c=0 } { for (i=1; i<=NF && c<n; i++) { printf "%d", $i % 10; c++ } }')
+  [ "${#rd_raw}" -eq "$rd_n" ] || return 1
+  printf '%s\n' "$rd_raw"
+}
+
+rand_alnum() {
+  local ra_n ra_raw
+  ra_n=$1
+  ra_raw=$(head -c "$ra_n" /dev/urandom 2>/dev/null | od -An -tu1 -v 2>/dev/null | awk -v n="$ra_n" 'BEGIN { chars="0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"; c=0 } { for (i=1; i<=NF && c<n; i++) { printf "%s", substr(chars, ($i % 62)+1, 1); c++ } }')
+  [ "${#ra_raw}" -eq "$ra_n" ] || return 1
+  printf '%s\n' "$ra_raw"
+}
+
+rand_alnum_upper() {
+  local rau_n rau_raw
+  rau_n=$1
+  rau_raw=$(head -c "$rau_n" /dev/urandom 2>/dev/null | od -An -tu1 -v 2>/dev/null | awk -v n="$rau_n" 'BEGIN { chars="0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"; c=0 } { for (i=1; i<=NF && c<n; i++) { printf "%s", substr(chars, ($i % 36)+1, 1); c++ } }')
+  [ "${#rau_raw}" -eq "$rau_n" ] || return 1
+  printf '%s\n' "$rau_raw"
+}
+
+rand_alpha_upper() {
+  local rapu_n rapu_raw
+  rapu_n=$1
+  rapu_raw=$(head -c "$rapu_n" /dev/urandom 2>/dev/null | od -An -tu1 -v 2>/dev/null | awk -v n="$rapu_n" 'BEGIN { chars="ABCDEFGHIJKLMNOPQRSTUVWXYZ"; c=0 } { for (i=1; i<=NF && c<n; i++) { printf "%s", substr(chars, ($i % 26)+1, 1); c++ } }')
+  [ "${#rapu_raw}" -eq "$rapu_n" ] || return 1
+  printf '%s\n' "$rapu_raw"
+}
+
+gen_imei() {
+  local gi_orig gi_prefix gi_suffix gi_body gi_check
+  gi_orig=${1:-}
+  gi_prefix=""
+  if luhn_valid "$gi_orig"; then
+    gi_prefix=$(printf '%s' "$gi_orig" | cut -c1-8)
+  fi
+  if [ -n "$gi_prefix" ] && is_digit_string "$gi_prefix" && [ "${#gi_prefix}" -eq 8 ]; then
+    gi_suffix=$(rand_dec 6) || return 1
+    gi_body="${gi_prefix}${gi_suffix}"
+  else
+    gi_suffix=$(rand_dec 12) || return 1
+    gi_body="86${gi_suffix}"
+  fi
+  gi_check=$(luhn_check_digit "$gi_body") || return 1
+  [ "${#gi_check}" -eq 1 ] || return 1
+  printf '%s%s\n' "$gi_body" "$gi_check"
+}
+
+read_template() {
+  local rt_file rt_line
+  rt_file="$TEMPLATE_DIR/$1"
+  [ -f "$rt_file" ] || { logf "identity: template missing: $rt_file"; return 1; }
+  while IFS= read -r rt_line || [ -n "$rt_line" ]; do
+    rt_line=$(printf '%s' "$rt_line" | tr -d '\r')
+    case "$rt_line" in ''|'#'*) continue;; esac
+    printf '%s\n' "$rt_line"
+    return 0
+  done < "$rt_file"
+  logf "identity: template is empty: $rt_file"
+  return 1
+}
+
+render_template() {
+  local rte_tpl rte_orig rte_out rte_pre rte_rest rte_tok rte_post rte_val rte_n rte_guard
+  rte_tpl=$1
+  rte_orig=${2:-}
+  rte_out=$rte_tpl
+  rte_guard=0
+  while :; do
+    case "$rte_out" in *'{'*'}'*) ;; *) break;; esac
+    rte_guard=$((rte_guard + 1))
+    [ "$rte_guard" -le 20 ] || { logf "identity: template has too many tokens"; return 1; }
+    rte_pre=${rte_out%%\{*}
+    rte_rest=${rte_out#*\{}
+    rte_tok=${rte_rest%%\}*}
+    rte_post=${rte_rest#*\}}
+    rte_val=""
+    case "$rte_tok" in
+      HEX:*)
+        rte_n=${rte_tok#HEX:}
+        if is_uint "$rte_n" && [ "$rte_n" -ge 1 ] && [ "$rte_n" -le 64 ]; then
+          rte_val=$(rand_hex "$rte_n" upper) || return 1
+        else
+          return 1
+        fi;;
+      hex:*)
+        rte_n=${rte_tok#hex:}
+        if is_uint "$rte_n" && [ "$rte_n" -ge 1 ] && [ "$rte_n" -le 64 ]; then
+          rte_val=$(rand_hex "$rte_n" lower) || return 1
+        else
+          return 1
+        fi;;
+      DEC:*)
+        rte_n=${rte_tok#DEC:}
+        if is_uint "$rte_n" && [ "$rte_n" -ge 1 ] && [ "$rte_n" -le 64 ]; then
+          rte_val=$(rand_dec "$rte_n") || return 1
+        else
+          return 1
+        fi;;
+      ALNUM:*)
+        rte_n=${rte_tok#ALNUM:}
+        if is_uint "$rte_n" && [ "$rte_n" -ge 1 ] && [ "$rte_n" -le 64 ]; then
+          rte_val=$(rand_alnum "$rte_n") || return 1
+        else
+          return 1
+        fi;;
+      ALNUMU:*)
+        rte_n=${rte_tok#ALNUMU:}
+        if is_uint "$rte_n" && [ "$rte_n" -ge 1 ] && [ "$rte_n" -le 64 ]; then
+          rte_val=$(rand_alnum_upper "$rte_n") || return 1
+        else
+          return 1
+        fi;;
+      ALPHAU:*)
+        rte_n=${rte_tok#ALPHAU:}
+        if is_uint "$rte_n" && [ "$rte_n" -ge 1 ] && [ "$rte_n" -le 64 ]; then
+          rte_val=$(rand_alpha_upper "$rte_n") || return 1
+        else
+          return 1
+        fi;;
+      IMEI)
+        rte_val=$(gen_imei "$rte_orig") || return 1;;
+      *)
+        logf "identity: unknown template token {$rte_tok}"
+        return 1;;
+    esac
+    [ -n "$rte_val" ] || return 1
+    rte_out="${rte_pre}${rte_val}${rte_post}"
+  done
+  printf '%s\n' "$rte_out"
+}
+
+choose_serial_template() {
+  local cst_orig cst_brand cst_brands
+  cst_orig=${1:-}
+  case "$SERIAL_SCHEME" in
+    xiaomi) printf '%s\n' serial_xiaomi.template; return 0;;
+    oplus) printf '%s\n' serial_oplus.template; return 0;;
+    oplus_wiped) printf '%s\n' serial_oplus_wiped.template; return 0;;
+    generic) printf '%s\n' serial.template; return 0;;
+    auto) ;;
+    *) logf "identity: unknown SERIAL_SCHEME=$SERIAL_SCHEME; using generic serial.template"; printf '%s\n' serial.template; return 0;;
+  esac
+  cst_brands=""
+  for cst_brand in ro.product.manufacturer ro.product.brand ro.product.vendor.manufacturer ro.product.odm.manufacturer; do
+    cst_brands="$cst_brands $(getprop "$cst_brand" 2>/dev/null || true)"
+  done
+  cst_brands=$(printf '%s' "$cst_brands" | tr 'A-Z' 'a-z')
+  case "$cst_brands" in
+    *xiaomi*|*redmi*|*poco*) printf '%s\n' serial_xiaomi.template; return 0;;
+    *oppo*|*realme*|*oneplus*)
+      if printf '%s' "$cst_orig" | grep -Eq '^[A-Za-z0-9]{8}$'; then
+        printf '%s\n' serial_oplus_wiped.template
+      else
+        printf '%s\n' serial_oplus.template
+      fi
+      return 0;;
+  esac
+  if printf '%s' "$cst_orig" | grep -Eq '^[0-9]{5}/[A-Za-z0-9]{9}$'; then
+    printf '%s\n' serial_xiaomi.template
+  else
+    printf '%s\n' serial.template
+  fi
+}
+
+history_has() {
+  local hh_kind hh_val
+  hh_kind=$1
+  hh_val=$2
+  [ -s "$HISTORY_FILE" ] || return 1
+  awk -F '\t' -v k="$hh_kind" -v v="$hh_val" '$3==k && $5==v { found=1 } END { exit !found }' "$HISTORY_FILE"
+}
+
+candidate_seen() {
+  local cs_kind cs_val cs_before cs_after
+  cs_kind=$1
+  cs_val=$2
+  cs_before=$3
+  cs_after=$4
+  history_has "$cs_kind" "$cs_val" && return 0
+  if [ -s "$cs_before" ] && awk -F '\t' -v k="$cs_kind" -v v="$cs_val" '$1==k && $3==v { found=1 } END { exit !found }' "$cs_before"; then
+    return 0
+  fi
+  if [ -s "$cs_after" ] && awk -F '\t' -v k="$cs_kind" -v v="$cs_val" '$1==k && $3==v { found=1 } END { exit !found }' "$cs_after"; then
+    return 0
+  fi
+  return 1
+}
+
+generate_candidate() {
+  local gc_kind gc_tname gc_orig gc_before gc_after gc_tpl gc_try gc_cand
+  gc_kind=$1
+  gc_tname=$2
+  gc_orig=$3
+  gc_before=$4
+  gc_after=$5
+  gc_tpl=$(read_template "$gc_tname") || return 1
+  gc_try=0
+  while [ "$gc_try" -lt 32 ]; do
+    gc_cand=$(render_template "$gc_tpl" "$gc_orig") || return 1
+    if valid_id_value "$gc_kind" "$gc_cand" && ! candidate_seen "$gc_kind" "$gc_cand" "$gc_before" "$gc_after"; then
+      printf '%s\n' "$gc_cand"
+      return 0
+    fi
+    gc_try=$((gc_try + 1))
+  done
+  logf "identity: template $gc_tname could not produce a valid unused $gc_kind value in 32 tries"
+  return 1
+}
+
+set_prop_value() {
+  local spv_rp spv_prop spv_value spv_now
+  spv_rp=$1
+  spv_prop=$2
+  spv_value=$3
+  "$spv_rp" -n "$spv_prop" "$spv_value" >/dev/null 2>&1 || return 1
+  spv_now=$("$spv_rp" "$spv_prop" 2>/dev/null || true)
+  [ "$spv_now" = "$spv_value" ]
+}
+
+ensure_originals() {
+  local eo_rp eo_tmp eo_v eo_p
+  eo_rp=$1
+  eo_tmp="$ORIG_FILE.tmp.$$"
+  if [ -f "$ORIG_FILE" ]; then cp "$ORIG_FILE" "$eo_tmp" || return 1; else : > "$eo_tmp" || return 1; fi
+  for eo_p in $ALLOWED_ID_PROPS; do
+    if awk -F '\t' -v p="$eo_p" '$1==p { found=1 } END { exit !found }' "$eo_tmp"; then continue; fi
+    eo_v=$("$eo_rp" "$eo_p" 2>/dev/null || true)
+    case "$eo_v" in ''|*'
+'*) continue;; esac
+    printf '%s\t%s\n' "$eo_p" "$eo_v" >> "$eo_tmp" || { rm -f "$eo_tmp"; return 1; }
+  done
+  chmod 600 "$eo_tmp" 2>/dev/null || true
+  mv "$eo_tmp" "$ORIG_FILE"
+}
+
+ensure_settings_originals() {
+  local eso_bin eso_tmp eso_ns eso_key eso_kind eso_tpl eso_val
+  eso_bin=$1
+  eso_tmp="$ORIG_SETTINGS_FILE.tmp.$$"
+  if [ -f "$ORIG_SETTINGS_FILE" ]; then cp "$ORIG_SETTINGS_FILE" "$eso_tmp" || return 1; else : > "$eso_tmp" || return 1; fi
+  while IFS='|' read -r eso_ns eso_key eso_kind eso_tpl; do
+    [ -n "$eso_ns" ] || continue
+    if awk -F '\t' -v ns="$eso_ns" -v k="$eso_key" '$1==ns && $2==k { found=1 } END { exit !found }' "$eso_tmp"; then continue; fi
+    eso_val=$(settings_get_value "$eso_bin" "$eso_ns" "$eso_key")
+    case "$eso_val" in ''|null|*'
+'*) continue;; esac
+    printf '%s\t%s\t%s\n' "$eso_ns" "$eso_key" "$eso_val" >> "$eso_tmp" || { rm -f "$eso_tmp"; return 1; }
+  done <<'EOF'
+secure|android_id|android_id|android_id_legacy.template
+secure|bluetooth_address|mac|bluetooth_address.template
+global|extm_uuid|uuid|extm_uuid.template
+system|key_mqs_uuid|uuid|key_mqs_uuid.template
+EOF
+  chmod 600 "$eso_tmp" 2>/dev/null || true
+  mv "$eso_tmp" "$ORIG_SETTINGS_FILE"
+}
+
+ssaid_dump_rows() {
+  local sdr_file sdr_xml
+  sdr_file=$1
+  sdr_xml=$2
+  abx2xml "$sdr_file" "$sdr_xml" >/dev/null 2>&1 || return 1
+  [ -s "$sdr_xml" ] || return 1
+  awk '
+    /<setting / {
+      pk=$0; sub(/^.*package="/, "", pk); sub(/".*$/, "", pk);
+      vl=$0; sub(/^.* value="/, "", vl); sub(/".*$/, "", vl);
+      if (length(vl)==16 && vl ~ /^[0-9A-Fa-f]+$/) printf "%s\t%s\n", pk, vl
+    }' "$sdr_xml"
+}
+
+android_pkg_selected() {
+  local aps_sel aps_pkg
+  aps_sel=$1
+  aps_pkg=$2
+  [ "$aps_sel" = "*" ] && return 0
+  case " $(printf '%s' "$aps_sel" | tr ',' ' ') " in
+    *" $aps_pkg "*) return 0;;
+  esac
+  return 1
+}
+
+collect_ssaid_before() {
+  local csb_work csb_batch csb_sel csb_uf csb_user csb_xml csb_out csb_pkg csb_val
+  csb_work=$1
+  csb_batch=$2
+  csb_sel=$3
+  for csb_uf in "$SYSTEM_USERS_ROOT"/[0-9]*/settings_ssaid.xml; do
+    [ -f "$csb_uf" ] || continue
+    csb_user=$(basename "$(dirname "$csb_uf")")
+    case "$csb_user" in ''|*[!0-9]*) continue;; esac
+    csb_xml="$csb_work/ssaid_probe.$csb_user.xml"
+    csb_out="$csb_work/ssaid_rows.$csb_user.tsv"
+    if ! ssaid_dump_rows "$csb_uf" "$csb_xml" > "$csb_out"; then
+      rm -f "$csb_out"
+      continue
+    fi
+    while IFS='	' read -r csb_pkg csb_val; do
+      [ -n "$csb_pkg" ] || continue
+      android_pkg_selected "$csb_sel" "$csb_pkg" || continue
+      printf '%s\t%s\t%s\n' "$csb_user" "$csb_pkg" "$csb_val" >> "$csb_work/ssaid_before.tsv"
+      printf 'android_id\t%s:%s\t%s\n' "$csb_user" "$csb_pkg" "$csb_val" >> "$csb_work/before.tsv"
+      printf '%s\tbefore\tandroid_id\t%s:%s\t%s\n' "$csb_batch" "$csb_user" "$csb_pkg" "$csb_val" >> "$csb_work/history_add.tsv"
+    done < "$csb_out"
+  done
+}
+
+apply_pending_android_id() {
+  local ap_pending ap_tmpdir ap_user ap_file ap_orig_xml ap_new_xml ap_new_abx ap_pre_abx
+  local ap_map ap_owner ap_mode ap_ctx ap_n ap_overall ap_users ap_rows ap_user_count
+  ap_pending="$PENDING_SSAID_FILE"
+  [ -s "$ap_pending" ] || return 0
+  if ! awk -F '\t' 'NF!=3 || $1 !~ /^[0-9]+$/ || $2 !~ /^[A-Za-z0-9_.]+$/ || length($3)!=16 || $3 !~ /^[0-9A-Fa-f]+$/ { bad=1 } END { exit bad }' "$ap_pending"; then
+    log "identity: pending Android ID plan is malformed; no SSAID file changed"
+    return 1
+  fi
+  [ -d "$SYSTEM_USERS_ROOT" ] || { log "identity: system users directory not found: $SYSTEM_USERS_ROOT"; return 1; }
+  if ! command -v abx2xml >/dev/null 2>&1 || ! command -v xml2abx >/dev/null 2>&1; then
+    log "identity: abx2xml/xml2abx not found; cannot apply Android ID update"
+    return 1
+  fi
+  ap_tmpdir=$(mktemp -d "$SYSTEM_USERS_ROOT/.antimark.XXXXXX" 2>/dev/null) || { log "identity: cannot create temp directory in $SYSTEM_USERS_ROOT"; return 1; }
+  cut -f1 "$ap_pending" | sort -u > "$ap_tmpdir/users.txt" || { rm -rf "$ap_tmpdir"; return 1; }
+  ap_overall=0
+  ap_users=0
+  ap_rows=0
+  ap_user_count=0
+  while IFS= read -r ap_user; do
+    [ -n "$ap_user" ] || continue
+    ap_user_count=$((ap_user_count + 1))
+    ap_file="$SYSTEM_USERS_ROOT/$ap_user/settings_ssaid.xml"
+    if [ ! -f "$ap_file" ]; then
+      log "identity: SSAID file missing for user $ap_user; pending plan kept"
+      ap_overall=1
+      continue
+    fi
+    ap_map="$ap_tmpdir/map.$ap_user.tsv"
+    awk -F '\t' -v u="$ap_user" '$1==u { print $2 "\t" $3 }' "$ap_pending" > "$ap_map"
+    if [ ! -s "$ap_map" ]; then
+      ap_overall=1
+      continue
+    fi
+    if [ ! -f "$ORIG_SSAID_DIR/$ap_user/settings_ssaid.xml" ]; then
+      if ! mkdir -p "$ORIG_SSAID_DIR/$ap_user" 2>/dev/null || ! cp -a "$ap_file" "$ORIG_SSAID_DIR/$ap_user/settings_ssaid.xml" 2>/dev/null; then
+        log "identity: could not back up original SSAID file for user $ap_user"
+        ap_overall=1
+        continue
+      fi
+      chmod 700 "$ORIG_SSAID_DIR/$ap_user" 2>/dev/null || true
+      chmod 600 "$ORIG_SSAID_DIR/$ap_user/settings_ssaid.xml" 2>/dev/null || true
+    fi
+    ap_orig_xml="$ap_tmpdir/ssaid.$ap_user.orig.xml"
+    if ! abx2xml "$ap_file" "$ap_orig_xml" >/dev/null 2>&1 || [ ! -s "$ap_orig_xml" ]; then
+      log "identity: abx2xml failed for user $ap_user; SSAID unchanged"
+      ap_overall=1
+      continue
+    fi
+    ap_new_xml="$ap_tmpdir/ssaid.$ap_user.new.xml"
+    if ! awk -F '\t' -v mapfile="$ap_map" '
+      BEGIN {
+        while ((getline line < mapfile) > 0) {
+          split(line, a, "\t"); m[a[1]]=a[2];
+        }
+        close(mapfile); changed=0;
+      }
+      {
+        line=$0;
+        if (line ~ /<setting /) {
+          pk=line; sub(/^.*package="/, "", pk); sub(/".*$/, "", pk);
+          if (pk in m) {
+            nv=m[pk];
+            if (line ~ / value="[^"]*"/) sub(/ value="[^"]*"/, " value=\"" nv "\"", line);
+            if (line ~ / defaultValue="[^"]*"/) sub(/ defaultValue="[^"]*"/, " defaultValue=\"" nv "\"", line);
+            changed++;
+          }
+        }
+        print line;
+      }
+      END { if (changed == 0) exit 1; }
+    ' "$ap_orig_xml" > "$ap_new_xml"; then
+      log "identity: no SSAID rows matched for user $ap_user; SSAID unchanged"
+      ap_overall=1
+      continue
+    fi
+    ap_new_abx="$ap_tmpdir/ssaid.$ap_user.new.abx"
+    if ! xml2abx "$ap_new_xml" "$ap_new_abx" >/dev/null 2>&1 || [ ! -s "$ap_new_abx" ]; then
+      log "identity: xml2abx failed for user $ap_user; SSAID unchanged"
+      ap_overall=1
+      continue
+    fi
+    ap_owner=$(stat -c '%u:%g' "$ap_file" 2>/dev/null || true)
+    ap_mode=$(stat -c '%a' "$ap_file" 2>/dev/null || true)
+    ap_ctx=$(stat -c '%C' "$ap_file" 2>/dev/null || true)
+    if [ -z "$ap_owner" ] || ! chown "$ap_owner" "$ap_new_abx" 2>/dev/null; then
+      log "identity: cannot set owner on SSAID temp for user $ap_user"
+      ap_overall=1
+      continue
+    fi
+    if [ -z "$ap_mode" ] || ! chmod "$ap_mode" "$ap_new_abx" 2>/dev/null; then
+      log "identity: cannot set mode on SSAID temp for user $ap_user"
+      ap_overall=1
+      continue
+    fi
+    if [ -n "$ap_ctx" ] && ! chcon "$ap_ctx" "$ap_new_abx" 2>/dev/null; then
+      log "identity: cannot set SELinux context on SSAID temp for user $ap_user"
+      ap_overall=1
+      continue
+    fi
+    ap_pre_abx="$ap_tmpdir/ssaid.$ap_user.pre.abx"
+    if ! cp -a "$ap_file" "$ap_pre_abx" 2>/dev/null; then
+      log "identity: cannot stage SSAID rollback for user $ap_user"
+      ap_overall=1
+      continue
+    fi
+    if ! mv -f "$ap_new_abx" "$ap_file" 2>/dev/null; then
+      log "identity: cannot replace SSAID file for user $ap_user"
+      ap_overall=1
+      continue
+    fi
+    if ! ssaid_dump_rows "$ap_file" "$ap_tmpdir/ssaid.$ap_user.verify.xml" > "$ap_tmpdir/ssaid.$ap_user.rows.tsv"; then
+      cp -a "$ap_pre_abx" "$ap_file" 2>/dev/null || true
+      log "identity: SSAID verification read failed for user $ap_user; previous file restored"
+      ap_overall=1
+      continue
+    fi
+    if ! awk -F '\t' -v mapfile="$ap_map" '
+      BEGIN { while ((getline line < mapfile) > 0) { split(line, a, "\t"); want[a[1]]=a[2]; n++; } close(mapfile); bad=0; }
+      { seen[$1]=$2; if (($1 in want) && want[$1] != $2) bad=1; }
+      END { for (p in want) if (!(p in seen)) bad=1; exit bad || n==0; }
+    ' "$ap_tmpdir/ssaid.$ap_user.rows.tsv"; then
+      cp -a "$ap_pre_abx" "$ap_file" 2>/dev/null || true
+      log "identity: SSAID verification mismatch for user $ap_user; previous file restored"
+      ap_overall=1
+      continue
+    fi
+    ap_n=$(wc -l < "$ap_map" 2>/dev/null | tr -d ' ')
+    is_uint "$ap_n" || ap_n=0
+    ap_rows=$((ap_rows + ap_n))
+    ap_users=$((ap_users + 1))
+    log "identity: Android ID updated on disk for user $ap_user ($ap_n row(s))"
+  done < "$ap_tmpdir/users.txt"
+
+  if [ "$ap_overall" -eq 0 ] && [ "$ap_user_count" -gt 0 ]; then
+    rm -f "$ap_pending" 2>/dev/null || true
+    date '+%Y-%m-%d %H:%M:%S' > "$SSAID_LAST_APPLIED" 2>/dev/null || true
+    chmod 600 "$SSAID_LAST_APPLIED" 2>/dev/null || true
+    log "identity: Android ID updates committed for $ap_rows row(s) across $ap_users user(s); new IDs load when Android starts"
+  else
+    log "identity: Android ID update incomplete; pending plan kept for next boot"
+  fi
+  rm -rf "$ap_tmpdir" 2>/dev/null || true
+  [ "$ap_overall" -eq 0 ]
+}
+
+identity_rotate_internal() {
+  local ir_mode ir_batch ir_work ir_p ir_old ir_active ir_selected_sn ir_selected_i1 ir_selected_i2 ir_selected_meid ir_selected_cpuid
+  local ir_orig_sn ir_orig_i1 ir_orig_i2 ir_new_sn ir_new_i1 ir_new_i2 ir_new_meid ir_new_cpuid
+  local ir_u ir_pkg ir_oldid ir_newid ir_n_sn ir_n_imei ir_n_meid ir_n_android ir_n_cpuid ir_n_settings ir_rc ir_total_after
+  local ir_sb_bin ir_sb_ns ir_sb_key ir_sb_kind ir_sb_tpl ir_sb_old ir_sb_new ir_sb_applied ir_sb_failed
+  local ir_serial_template
+  ir_mode=${1:-hot}
+  if [ "$ENABLED" != 1 ] || [ -f "$STATE/disable" ]; then
+    log "identity: module disabled; no change"
+    return 1
+  fi
+  if [ "$IDENTITY_ENABLE" != 1 ]; then
+    log "identity: IDENTITY_ENABLE is not 1; no change"
+    return 1
+  fi
+  if ! rp=$(find_resetprop); then
+    log "identity: resetprop not found; no change"
+    return 1
+  fi
+  if ! ensure_originals "$rp"; then
+    log "identity: could not snapshot original runtime properties; no change"
+    return 1
+  fi
+  ir_sb_bin=""
+  if [ "$IDENTITY_ROTATE_SETTINGS_IDS" = 1 ]; then
+    ir_sb_bin=$(find_settings_cmd 2>/dev/null || true)
+    if [ -z "$ir_sb_bin" ]; then logf "identity: settings command not found; settings identifiers are skipped"; fi
+  fi
+
+  ir_batch="$(date -u +%Y%m%dT%H%M%SZ)-$$"
+  if [ -e "$BATCH_DIR/$ir_batch" ]; then ir_batch="${ir_batch}-2"; fi
+  ir_work=$(mktemp -d "$RUN_DIR/id.XXXXXX" 2>/dev/null) || { log "identity: cannot create work directory"; return 1; }
+  local ir_tmpfile
+  for ir_tmpfile in before.tsv after.tsv history_add.tsv prop_before.tsv new_props.tsv ssaid_before.tsv ssaid_new.tsv settings_before.tsv settings_new.tsv; do
+    : > "$ir_work/$ir_tmpfile" || { rm -rf "$ir_work"; return 1; }
+  done
+
+  ir_selected_sn=""
+  for ir_p in $IDENTITY_PROPS; do
+    case " $SN_ALLOWED_PROPS " in *" $ir_p "*) ;; *) logf "identity: unsupported SN property skipped: $ir_p"; continue;; esac
+    if awk -F '\t' -v p="$ir_p" '$1==p { found=1 } END { exit !found }' "$ORIG_FILE"; then
+      ir_selected_sn="$ir_selected_sn $ir_p"
+    else
+      logf "identity: serial property not present, skipped: $ir_p"
+    fi
+  done
+  ir_selected_i1=""
+  ir_selected_i2=""
+  ir_selected_meid=""
+  ir_selected_cpuid=""
+  if [ "$IDENTITY_ROTATE_IMEI" = 1 ]; then
+    for ir_p in $IMEI1_PROPS; do
+      if awk -F '\t' -v p="$ir_p" '$1==p { found=1 } END { exit !found }' "$ORIG_FILE"; then ir_selected_i1="$ir_selected_i1 $ir_p"; fi
+    done
+    for ir_p in $IMEI2_PROPS; do
+      if awk -F '\t' -v p="$ir_p" '$1==p { found=1 } END { exit !found }' "$ORIG_FILE"; then ir_selected_i2="$ir_selected_i2 $ir_p"; fi
+    done
+    for ir_p in $MEID_PROPS; do
+      if awk -F '\t' -v p="$ir_p" '$1==p { found=1 } END { exit !found }' "$ORIG_FILE"; then ir_selected_meid="$ir_selected_meid $ir_p"; fi
+    done
+  fi
+  if [ "$IDENTITY_ROTATE_CPUID" = 1 ]; then
+    for ir_p in $CPUID_PROPS; do
+      if awk -F '\t' -v p="$ir_p" '$1==p { found=1 } END { exit !found }' "$ORIG_FILE"; then ir_selected_cpuid="$ir_p"; fi
+    done
+  fi
+
+  ir_orig_sn=""
+  ir_orig_i1=""
+  ir_orig_i2=""
+  ir_active=""
+  for ir_p in $ir_selected_sn; do
+    ir_old=$("$rp" "$ir_p" 2>/dev/null || true)
+    [ -n "$ir_old" ] || { logf "identity: serial property currently empty, skipped: $ir_p"; continue; }
+    ir_active="$ir_active $ir_p"
+    [ -n "$ir_orig_sn" ] || ir_orig_sn=$(orig_of_prop "$ORIG_FILE" "$ir_p")
+    printf 'sn\t%s\t%s\n' "$ir_p" "$ir_old" >> "$ir_work/before.tsv"
+    printf '%s\t%s\n' "$ir_p" "$ir_old" >> "$ir_work/prop_before.tsv"
+    printf '%s\tbefore\tsn\t%s\t%s\n' "$ir_batch" "$ir_p" "$ir_old" >> "$ir_work/history_add.tsv"
+  done
+  ir_selected_sn=${ir_active# }
+
+  if [ -n "$ir_selected_i1" ]; then
+    ir_active=""
+    for ir_p in $ir_selected_i1; do
+      ir_old=$("$rp" "$ir_p" 2>/dev/null || true)
+      [ -n "$ir_old" ] || continue
+      ir_active="$ir_active $ir_p"
+      [ -n "$ir_orig_i1" ] || ir_orig_i1=$(orig_of_prop "$ORIG_FILE" "$ir_p")
+      printf 'imei\t%s\t%s\n' "$ir_p" "$ir_old" >> "$ir_work/before.tsv"
+      printf '%s\t%s\n' "$ir_p" "$ir_old" >> "$ir_work/prop_before.tsv"
+      printf '%s\tbefore\timei\t%s\t%s\n' "$ir_batch" "$ir_p" "$ir_old" >> "$ir_work/history_add.tsv"
+    done
+    ir_selected_i1=${ir_active# }
+  fi
+  if [ -n "$ir_selected_i2" ]; then
+    ir_active=""
+    for ir_p in $ir_selected_i2; do
+      ir_old=$("$rp" "$ir_p" 2>/dev/null || true)
+      [ -n "$ir_old" ] || continue
+      ir_active="$ir_active $ir_p"
+      [ -n "$ir_orig_i2" ] || ir_orig_i2=$(orig_of_prop "$ORIG_FILE" "$ir_p")
+      printf 'imei\t%s\t%s\n' "$ir_p" "$ir_old" >> "$ir_work/before.tsv"
+      printf '%s\t%s\n' "$ir_p" "$ir_old" >> "$ir_work/prop_before.tsv"
+      printf '%s\tbefore\timei\t%s\t%s\n' "$ir_batch" "$ir_p" "$ir_old" >> "$ir_work/history_add.tsv"
+    done
+    ir_selected_i2=${ir_active# }
+  fi
+  if [ -n "$ir_selected_meid" ]; then
+    ir_active=""
+    for ir_p in $ir_selected_meid; do
+      ir_old=$("$rp" "$ir_p" 2>/dev/null || true)
+      [ -n "$ir_old" ] || continue
+      ir_active="$ir_active $ir_p"
+      printf 'meid\t%s\t%s\n' "$ir_p" "$ir_old" >> "$ir_work/before.tsv"
+      printf '%s\t%s\n' "$ir_p" "$ir_old" >> "$ir_work/prop_before.tsv"
+      printf '%s\tbefore\tmeid\t%s\t%s\n' "$ir_batch" "$ir_p" "$ir_old" >> "$ir_work/history_add.tsv"
+    done
+    ir_selected_meid=${ir_active# }
+  fi
+  if [ -n "$ir_selected_cpuid" ]; then
+    ir_old=$("$rp" "$ir_selected_cpuid" 2>/dev/null || true)
+    if [ -n "$ir_old" ]; then
+      printf 'cpuid\t%s\t%s\n' "$ir_selected_cpuid" "$ir_old" >> "$ir_work/before.tsv"
+      printf '%s\t%s\n' "$ir_selected_cpuid" "$ir_old" >> "$ir_work/prop_before.tsv"
+      printf '%s\tbefore\tcpuid\t%s\t%s\n' "$ir_batch" "$ir_selected_cpuid" "$ir_old" >> "$ir_work/history_add.tsv"
+    else
+      ir_selected_cpuid=""
+    fi
+  fi
+
+  if [ -n "$ir_sb_bin" ]; then
+    if ! ensure_settings_originals "$ir_sb_bin"; then
+      log "identity: could not snapshot original settings identifiers; no change"
+      rm -rf "$ir_work"
+      return 1
+    fi
+    while IFS='|' read -r ir_sb_ns ir_sb_key ir_sb_kind ir_sb_tpl; do
+      [ -n "$ir_sb_ns" ] || continue
+      ir_sb_old=$(settings_get_value "$ir_sb_bin" "$ir_sb_ns" "$ir_sb_key")
+      case "$ir_sb_old" in ''|null) continue;; esac
+      printf '%s\t%s\t%s\n' "$ir_sb_kind" "settings:$ir_sb_ns/$ir_sb_key" "$ir_sb_old" >> "$ir_work/before.tsv"
+      printf '%s\tbefore\t%s\t%s\t%s\n' "$ir_batch" "$ir_sb_kind" "settings:$ir_sb_ns/$ir_sb_key" "$ir_sb_old" >> "$ir_work/history_add.tsv"
+      printf '%s\t%s\t%s\t%s\t%s\n' "$ir_sb_ns" "$ir_sb_key" "$ir_sb_kind" "$ir_sb_tpl" "$ir_sb_old" >> "$ir_work/settings_before.tsv"
+    done <<'EOF'
+secure|android_id|android_id|android_id_legacy.template
+secure|bluetooth_address|mac|bluetooth_address.template
+global|extm_uuid|uuid|extm_uuid.template
+system|key_mqs_uuid|uuid|key_mqs_uuid.template
+EOF
+  fi
+
+  if [ "$IDENTITY_ROTATE_ANDROID_ID" = 1 ]; then
+    collect_ssaid_before "$ir_work" "$ir_batch" "$ANDROID_ID_PACKAGES"
+  fi
+
+  if [ ! -s "$ir_work/before.tsv" ]; then
+    log "identity: no supported identifier is available for rotation; no change"
+    rm -rf "$ir_work"
+    return 1
+  fi
+
+  ir_new_sn=""
+  ir_new_i1=""
+  ir_new_i2=""
+  ir_new_meid=""
+  ir_new_cpuid=""
+  if [ -n "$ir_selected_sn" ]; then
+    ir_serial_template=$(choose_serial_template "$ir_orig_sn")
+    logf "identity: serial template selected: $ir_serial_template"
+    ir_new_sn=$(generate_candidate sn "$ir_serial_template" "$ir_orig_sn" "$ir_work/before.tsv" "$ir_work/after.tsv") || { log "identity: serial template failed; no identifier was applied"; rm -rf "$ir_work"; return 1; }
+  fi
+  if [ -n "$ir_selected_i1" ]; then
+    ir_new_i1=$(generate_candidate imei imei1.template "$ir_orig_i1" "$ir_work/before.tsv" "$ir_work/after.tsv") || { log "identity: IMEI slot 1 template failed; no identifier was applied"; rm -rf "$ir_work"; return 1; }
+  fi
+  if [ -n "$ir_selected_i2" ]; then
+    ir_new_i2=$(generate_candidate imei imei2.template "$ir_orig_i2" "$ir_work/before.tsv" "$ir_work/after.tsv") || { log "identity: IMEI slot 2 template failed; no identifier was applied"; rm -rf "$ir_work"; return 1; }
+  fi
+  if [ -n "$ir_selected_meid" ]; then
+    ir_new_meid=$(generate_candidate meid meid.template "" "$ir_work/before.tsv" "$ir_work/after.tsv") || { log "identity: MEID template failed; no identifier was applied"; rm -rf "$ir_work"; return 1; }
+  fi
+  if [ -n "$ir_selected_cpuid" ]; then
+    ir_new_cpuid=$(generate_candidate cpuid cpuid.template "$(orig_of_prop "$ORIG_FILE" "$ir_selected_cpuid")" "$ir_work/before.tsv" "$ir_work/after.tsv") || { log "identity: cpuid template failed; no identifier was applied"; rm -rf "$ir_work"; return 1; }
+  fi
+
+  ir_n_sn=0
+  if [ -n "$ir_new_sn" ]; then
+    for ir_p in $ir_selected_sn; do
+      printf 'sn\t%s\t%s\n' "$ir_p" "$ir_new_sn" >> "$ir_work/after.tsv"
+      printf '%s\t%s\n' "$ir_p" "$ir_new_sn" >> "$ir_work/new_props.tsv"
+      printf '%s\tafter\tsn\t%s\t%s\n' "$ir_batch" "$ir_p" "$ir_new_sn" >> "$ir_work/history_add.tsv"
+      ir_n_sn=$((ir_n_sn + 1))
+    done
+  fi
+  ir_n_imei=0
+  if [ -n "$ir_new_i1" ]; then
+    for ir_p in $ir_selected_i1; do
+      printf 'imei\t%s\t%s\n' "$ir_p" "$ir_new_i1" >> "$ir_work/after.tsv"
+      printf '%s\t%s\n' "$ir_p" "$ir_new_i1" >> "$ir_work/new_props.tsv"
+      printf '%s\tafter\timei\t%s\t%s\n' "$ir_batch" "$ir_p" "$ir_new_i1" >> "$ir_work/history_add.tsv"
+      ir_n_imei=$((ir_n_imei + 1))
+    done
+  fi
+  if [ -n "$ir_new_i2" ]; then
+    for ir_p in $ir_selected_i2; do
+      printf 'imei\t%s\t%s\n' "$ir_p" "$ir_new_i2" >> "$ir_work/after.tsv"
+      printf '%s\t%s\n' "$ir_p" "$ir_new_i2" >> "$ir_work/new_props.tsv"
+      printf '%s\tafter\timei\t%s\t%s\n' "$ir_batch" "$ir_p" "$ir_new_i2" >> "$ir_work/history_add.tsv"
+      ir_n_imei=$((ir_n_imei + 1))
+    done
+  fi
+  ir_n_meid=0
+  if [ -n "$ir_new_meid" ]; then
+    for ir_p in $ir_selected_meid; do
+      printf 'meid\t%s\t%s\n' "$ir_p" "$ir_new_meid" >> "$ir_work/after.tsv"
+      printf '%s\t%s\n' "$ir_p" "$ir_new_meid" >> "$ir_work/new_props.tsv"
+      printf '%s\tafter\tmeid\t%s\t%s\n' "$ir_batch" "$ir_p" "$ir_new_meid" >> "$ir_work/history_add.tsv"
+      ir_n_meid=$((ir_n_meid + 1))
+    done
+  fi
+  ir_n_cpuid=0
+  if [ -n "$ir_new_cpuid" ]; then
+    for ir_p in $ir_selected_cpuid; do
+      printf 'cpuid\t%s\t%s\n' "$ir_p" "$ir_new_cpuid" >> "$ir_work/after.tsv"
+      printf '%s\t%s\n' "$ir_p" "$ir_new_cpuid" >> "$ir_work/new_props.tsv"
+      printf '%s\tafter\tcpuid\t%s\t%s\n' "$ir_batch" "$ir_p" "$ir_new_cpuid" >> "$ir_work/history_add.tsv"
+      ir_n_cpuid=$((ir_n_cpuid + 1))
+    done
+  fi
+  ir_n_android=0
+  if [ "$IDENTITY_ROTATE_ANDROID_ID" = 1 ] && [ -s "$ir_work/ssaid_before.tsv" ]; then
+    while IFS='	' read -r ir_u ir_pkg ir_oldid; do
+      [ -n "$ir_u" ] || continue
+      ir_newid=$(generate_candidate android_id android_id.template "" "$ir_work/before.tsv" "$ir_work/after.tsv") || { log "identity: Android ID template failed for $ir_u:$ir_pkg; no identifier was applied"; rm -rf "$ir_work"; return 1; }
+      printf 'android_id\t%s:%s\t%s\n' "$ir_u" "$ir_pkg" "$ir_newid" >> "$ir_work/after.tsv"
+      printf '%s\t%s\t%s\n' "$ir_u" "$ir_pkg" "$ir_newid" >> "$ir_work/ssaid_new.tsv"
+      printf '%s\tafter\tandroid_id\t%s:%s\t%s\n' "$ir_batch" "$ir_u" "$ir_pkg" "$ir_newid" >> "$ir_work/history_add.tsv"
+      ir_n_android=$((ir_n_android + 1))
+    done < "$ir_work/ssaid_before.tsv"
+  fi
+  ir_n_settings=0
+  if [ -s "$ir_work/settings_before.tsv" ]; then
+    while IFS='	' read -r ir_sb_ns ir_sb_key ir_sb_kind ir_sb_tpl ir_sb_old; do
+      [ -n "$ir_sb_ns" ] || continue
+      ir_sb_new=$(generate_candidate "$ir_sb_kind" "$ir_sb_tpl" "" "$ir_work/before.tsv" "$ir_work/after.tsv") || { log "identity: $ir_sb_kind template failed for settings $ir_sb_ns/$ir_sb_key; no identifier was applied"; rm -rf "$ir_work"; return 1; }
+      printf '%s\t%s\t%s\n' "$ir_sb_ns" "$ir_sb_key" "$ir_sb_new" >> "$ir_work/settings_new.tsv"
+      printf '%s\t%s\t%s\n' "$ir_sb_kind" "settings:$ir_sb_ns/$ir_sb_key" "$ir_sb_new" >> "$ir_work/after.tsv"
+      printf '%s\tafter\t%s\t%s\t%s\n' "$ir_batch" "$ir_sb_kind" "settings:$ir_sb_ns/$ir_sb_key" "$ir_sb_new" >> "$ir_work/history_add.tsv"
+      ir_n_settings=$((ir_n_settings + 1))
+    done < "$ir_work/settings_before.tsv"
+  fi
+
+  if [ ! -s "$ir_work/new_props.tsv" ] && [ ! -s "$ir_work/ssaid_new.tsv" ] && [ ! -s "$ir_work/settings_new.tsv" ]; then
+    log "identity: no new identifier was generated; no change"
+    rm -rf "$ir_work"
+    return 1
+  fi
+
+  ir_rc=0
+  local ir_applied ir_failed
+  ir_applied=0
+  ir_failed=0
+  while IFS='	' read -r ir_p ir_newid; do
+    [ -n "$ir_p" ] || continue
+    if set_prop_value "$rp" "$ir_p" "$ir_newid"; then
+      ir_applied=$((ir_applied + 1))
+    else
+      ir_failed=$((ir_failed + 1))
+      log "identity: failed to overlay runtime property $ir_p"
+    fi
+  done < "$ir_work/new_props.tsv"
+  if [ "$ir_failed" -gt 0 ]; then
+    ir_rc=1
+    log "identity: property overlay had $ir_failed failure(s); newly generated state is saved for retry/restore"
+  fi
+  ir_sb_applied=0
+  ir_sb_failed=0
+  while IFS='	' read -r ir_sb_ns ir_sb_key ir_sb_new; do
+    [ -n "$ir_sb_ns" ] || continue
+    if settings_put_verify "$ir_sb_bin" "$ir_sb_ns" "$ir_sb_key" "$ir_sb_new"; then
+      ir_sb_applied=$((ir_sb_applied + 1))
+    else
+      ir_sb_failed=$((ir_sb_failed + 1))
+      log "identity: failed to set settings identifier $ir_sb_ns/$ir_sb_key"
+    fi
+  done < "$ir_work/settings_new.tsv"
+  if [ "$ir_sb_failed" -gt 0 ]; then
+    ir_rc=1
+    log "identity: settings identifier overlay had $ir_sb_failed failure(s)"
+  fi
+
+  if ! cp "$ir_work/new_props.tsv" "$IDENTITY_FILE.tmp.$$" 2>/dev/null || ! chmod 600 "$IDENTITY_FILE.tmp.$$" 2>/dev/null || ! mv -f "$IDENTITY_FILE.tmp.$$" "$IDENTITY_FILE" 2>/dev/null; then
+    log "identity: could not write $IDENTITY_FILE; restore information may be incomplete"
+    rm -f "$IDENTITY_FILE.tmp.$$" 2>/dev/null || true
+    ir_rc=1
+  fi
+
+  if [ -s "$ir_work/ssaid_new.tsv" ]; then
+    if ! cp "$ir_work/ssaid_new.tsv" "$PENDING_SSAID_FILE.tmp.$$" 2>/dev/null || ! chmod 600 "$PENDING_SSAID_FILE.tmp.$$" 2>/dev/null || ! mv -f "$PENDING_SSAID_FILE.tmp.$$" "$PENDING_SSAID_FILE" 2>/dev/null; then
+      log "identity: could not save pending Android ID plan"
+      rm -f "$PENDING_SSAID_FILE.tmp.$$" 2>/dev/null || true
+      ir_rc=1
+    fi
+  fi
+
+  if ! mkdir -p "$BATCH_DIR/$ir_batch" 2>/dev/null || ! cp "$ir_work/before.tsv" "$BATCH_DIR/$ir_batch/before.tsv" 2>/dev/null || ! cp "$ir_work/after.tsv" "$BATCH_DIR/$ir_batch/after.tsv" 2>/dev/null; then
+    log "identity: could not save batch snapshots"
+    ir_rc=1
+  else
+    chmod 700 "$BATCH_DIR/$ir_batch" 2>/dev/null || true
+    chmod 600 "$BATCH_DIR/$ir_batch/before.tsv" "$BATCH_DIR/$ir_batch/after.tsv" 2>/dev/null || true
+    printf 'batch=%s\nmode=%s\ncreated=%s\nsn_props=%s\nimei_props=%s\nmeid_props=%s\ncpuid_props=%s\nandroid_rows=%s\nsettings_ids=%s\n' "$ir_batch" "$ir_mode" "$(date '+%Y-%m-%d %H:%M:%S')" "$ir_n_sn" "$ir_n_imei" "$ir_n_meid" "$ir_n_cpuid" "$ir_n_android" "$ir_n_settings" > "$BATCH_DIR/$ir_batch/meta.txt" 2>/dev/null || true
+    chmod 600 "$BATCH_DIR/$ir_batch/meta.txt" 2>/dev/null || true
+  fi
+  if ! cat "$ir_work/history_add.tsv" >> "$HISTORY_FILE" 2>/dev/null; then
+    log "identity: could not append identity history"
+    ir_rc=1
+  fi
+  chmod 600 "$HISTORY_FILE" 2>/dev/null || true
+  rm -f "$STATE/identity_disabled" 2>/dev/null || true
+
+  ir_total_after=$(wc -l < "$ir_work/after.tsv" 2>/dev/null | tr -d ' ')
+  is_uint "$ir_total_after" || ir_total_after=0
+  log "identity: rotated $ir_total_after identifier value(s) (runtime properties applied: $ir_applied; failed: $ir_failed; settings IDs applied: $ir_sb_applied; failed: $ir_sb_failed; Android ID pending: $ir_n_android; batch $ir_batch); values not logged"
+
+  if [ "$ir_mode" = boot ] && [ -s "$ir_work/ssaid_new.tsv" ]; then
+    if ! apply_pending_android_id; then ir_rc=1; fi
+  elif [ "$ir_mode" != boot ] && [ "$ir_n_android" -gt 0 ]; then
+    log "identity: Android ID values are staged in pending_android_id.tsv and load on the next boot"
+  fi
+  rm -rf "$ir_work" 2>/dev/null || true
+  return "$ir_rc"
+}
+
+identity_apply_internal() {
+  local iai_rp iai_kind iai_p iai_fake iai_applied iai_failed iai_total
+  if [ "$ENABLED" != 1 ] || [ -f "$STATE/disable" ]; then
+    log "identity: module disabled; skip property apply"
+    return 0
+  fi
+  if [ "$IDENTITY_ENABLE" != 1 ]; then
+    log "identity: disabled; skip property apply"
+    return 0
+  fi
+  if [ -f "$STATE/identity_disabled" ]; then
+    log "identity: restored/disabled marker present; skip property apply"
+    return 0
+  fi
+  if [ ! -f "$IDENTITY_FILE" ]; then
+    log "identity: no saved runtime overlay; nothing to apply in this phase"
+    return 0
+  fi
+  if [ ! -s "$IDENTITY_FILE" ]; then
+    log "identity: saved overlay has no runtime properties (Android ID only)"
+    return 0
+  fi
+  if ! iai_rp=$(find_resetprop); then
+    log "identity: resetprop not found; cannot apply saved overlay"
+    return 1
+  fi
+  iai_applied=0
+  iai_failed=0
+  iai_total=0
+  while IFS='	' read -r iai_p iai_fake; do
+    [ -n "$iai_p" ] || continue
+    iai_total=$((iai_total + 1))
+    if ! iai_kind=$(prop_kind "$iai_p"); then
+      log "identity: unsupported property in state skipped: $iai_p"
+      iai_failed=$((iai_failed + 1))
+      continue
+    fi
+    if ! valid_id_value "$iai_kind" "$iai_fake"; then
+      log "identity: invalid saved value for $iai_p skipped"
+      iai_failed=$((iai_failed + 1))
+      continue
+    fi
+    if set_prop_value "$iai_rp" "$iai_p" "$iai_fake"; then
+      iai_applied=$((iai_applied + 1))
+    else
+      iai_failed=$((iai_failed + 1))
+      log "identity: failed to apply saved overlay to $iai_p"
+    fi
+  done < "$IDENTITY_FILE"
+  log "identity: applied saved runtime property overlay ($iai_applied/$iai_total; failed=$iai_failed; values not logged)"
+  [ "$iai_applied" -gt 0 ] && [ "$iai_failed" -eq 0 ]
+}
+
+identity_boot_apply() {
+  local iba_rc
+  if [ "$ENABLED" != 1 ] || [ -f "$STATE/disable" ]; then
+    log "identity: module disabled; skip boot apply"
+    return 0
+  fi
+  if [ "$IDENTITY_ENABLE" != 1 ]; then
+    log "identity: disabled; skip boot apply"
+    return 0
+  fi
+  if [ -f "$STATE/identity_disabled" ]; then
+    log "identity: restored/disabled marker present; skip boot apply"
+    return 0
+  fi
+  iba_rc=0
+  if [ -s "$PENDING_SSAID_FILE" ]; then
+    log "identity: applying pending Android ID update before apps start"
+    apply_pending_android_id || iba_rc=1
+  fi
+  if [ ! -f "$IDENTITY_FILE" ]; then
+    identity_rotate_internal boot
+    return $?
+  fi
+  identity_apply_internal || iba_rc=1
+  return "$iba_rc"
+}
+
+identity_restore_internal() {
+  local irs_failed irs_restored irs_rp irs_p irs_orig irs_ufile irs_user irs_dest irs_tmp
+  local irs_ssaid_failed irs_ssaid_restored
+  local irs_sb_failed irs_sb_restored irs_sb_bin irs_sb_ns irs_sb_key irs_sb_orig
+  irs_failed=0
+  irs_restored=0
+  if [ -s "$ORIG_FILE" ]; then
+    if ! irs_rp=$(find_resetprop); then
+      log "identity: resetprop not found; cannot restore runtime properties now (reboot will use hardware values)"
+      irs_failed=$((irs_failed + 1))
+    else
+      while IFS='	' read -r irs_p irs_orig; do
+        [ -n "$irs_p" ] || continue
+        case " $ALLOWED_ID_PROPS " in *" $irs_p "*) ;; *) irs_failed=$((irs_failed + 1)); continue;; esac
+        if set_prop_value "$irs_rp" "$irs_p" "$irs_orig"; then
+          irs_restored=$((irs_restored + 1))
+          log "identity: restored original runtime property $irs_p"
+        else
+          irs_failed=$((irs_failed + 1))
+          log "identity: failed to restore runtime property $irs_p"
+        fi
+      done < "$ORIG_FILE"
+      if [ "$irs_failed" -eq 0 ]; then
+        rm -f "$ORIG_FILE" "$IDENTITY_FILE" 2>/dev/null || true
+      fi
+    fi
+  else
+    log "identity: no original runtime snapshot; rebooting restores hardware values"
+    rm -f "$IDENTITY_FILE" 2>/dev/null || true
+  fi
+
+  irs_ssaid_failed=0
+  irs_ssaid_restored=0
+  if [ -d "$ORIG_SSAID_DIR" ]; then
+    for irs_ufile in "$ORIG_SSAID_DIR"/[0-9]*/settings_ssaid.xml; do
+      [ -f "$irs_ufile" ] || continue
+      irs_user=${irs_ufile#"$ORIG_SSAID_DIR"/}
+      irs_user=${irs_user%%/*}
+      irs_dest="$SYSTEM_USERS_ROOT/$irs_user/settings_ssaid.xml"
+      if [ ! -d "$SYSTEM_USERS_ROOT/$irs_user" ]; then
+        log "identity: system user directory missing, cannot restore SSAID for user $irs_user"
+        irs_ssaid_failed=$((irs_ssaid_failed + 1))
+        continue
+      fi
+      irs_tmp="$irs_dest.antimark.restore.$$"
+      if cp -a "$irs_ufile" "$irs_tmp" 2>/dev/null && mv -f "$irs_tmp" "$irs_dest" 2>/dev/null; then
+        irs_ssaid_restored=$((irs_ssaid_restored + 1))
+        log "identity: restored original Android ID file for user $irs_user on disk (reloads next boot)"
+      else
+        rm -f "$irs_tmp" 2>/dev/null || true
+        irs_ssaid_failed=$((irs_ssaid_failed + 1))
+        log "identity: failed to restore Android ID file for user $irs_user"
+      fi
+    done
+    if [ "$irs_ssaid_failed" -eq 0 ]; then
+      rm -rf "$ORIG_SSAID_DIR" 2>/dev/null || true
+      mkdir -p "$ORIG_SSAID_DIR" 2>/dev/null || true
+    fi
+  fi
+
+  if [ -f "$PENDING_SSAID_FILE" ]; then
+    rm -f "$PENDING_SSAID_FILE" 2>/dev/null || true
+    log "identity: pending Android ID plan cancelled"
+  fi
+  rm -f "$SSAID_LAST_APPLIED" 2>/dev/null || true
+
+  irs_sb_failed=0
+  irs_sb_restored=0
+  if [ -s "$ORIG_SETTINGS_FILE" ]; then
+    if ! irs_sb_bin=$(find_settings_cmd 2>/dev/null || true) || [ -z "$irs_sb_bin" ]; then
+      log "identity: settings command not found; cannot restore persisted settings identifiers"
+      irs_sb_failed=$((irs_sb_failed + 1))
+    else
+      while IFS='	' read -r irs_sb_ns irs_sb_key irs_sb_orig; do
+        [ -n "$irs_sb_ns" ] || continue
+        if settings_put_verify "$irs_sb_bin" "$irs_sb_ns" "$irs_sb_key" "$irs_sb_orig"; then
+          irs_sb_restored=$((irs_sb_restored + 1))
+          log "identity: restored original settings identifier $irs_sb_ns/$irs_sb_key"
+        else
+          irs_sb_failed=$((irs_sb_failed + 1))
+          log "identity: failed to restore settings identifier $irs_sb_ns/$irs_sb_key"
+        fi
+      done < "$ORIG_SETTINGS_FILE"
+      if [ "$irs_sb_failed" -eq 0 ]; then
+        rm -f "$ORIG_SETTINGS_FILE" 2>/dev/null || true
+      fi
+    fi
+  fi
+  touch "$STATE/identity_disabled" 2>/dev/null || true
+
+  if [ "$irs_failed" -eq 0 ] && [ "$irs_ssaid_failed" -eq 0 ] && [ "$irs_sb_failed" -eq 0 ]; then
+    log "identity: restored runtime properties ($irs_restored), settings identifiers ($irs_sb_restored) and Android ID backups ($irs_ssaid_restored user(s)); Android ID changes made on disk load on next boot"
+    return 0
+  fi
+  log "identity: restore was partial; original snapshots kept for retry"
+  return 1
+}
+
+# ---------- command implementations ----------
+
+perform_cycle() {
+  TRIGGER=$1
+  LAST_CANDIDATES=0
+  LAST_BACKUP_ID=""
+  LAST_DELETED=0
+  LAST_FAILED=0
+  LAST_RC=0
+  if [ "$ENABLED" != 1 ] || [ -f "$STATE/disable" ]; then
+    log "$TRIGGER: module disabled; nothing done"
+    write_summary
+    return 0
+  fi
+  if ! acquire_run_lock; then
+    log "$TRIGGER: another operation is already running; skipped"
+    LAST_RC=1
+    write_summary
+    return 1
+  fi
+  if any_pkg_running; then
+    log "$TRIGGER: refused because a configured package is still running"
+    LAST_RC=2
+    write_summary
+    release_run_lock
+    return 2
+  fi
+  cleanup_run "$TRIGGER"
+  rc=$?
+  if [ "$rc" -eq 0 ] && [ "$IDENTITY_ENABLE" = 1 ] && [ "$IDENTITY_ROTATE_ON_CLEAN" = 1 ] && [ ! -f "$STATE/identity_disabled" ]; then
+    identity_rotate_internal
+    rc=$?
+  fi
+  LAST_RC=$rc
+  write_summary
+  release_run_lock
+  return "$rc"
+}
+
+cmd_action() {
+  ensure_ready || return 1
+  log "action: manual request received"
+  perform_cycle manual
+}
+
+cmd_rotate_id() {
+  ensure_ready || return 1
+  if ! acquire_run_lock; then log "rotate-id: another operation is already running"; return 1; fi
+  if any_pkg_running; then
+    log "rotate-id: refused because a configured package is still running"
+    release_run_lock
+    return 2
+  fi
+  identity_rotate_internal
+  rc=$?
+  release_run_lock
+  return "$rc"
+}
+
+cmd_identity_restore() {
+  ensure_ready || return 1
+  if ! acquire_run_lock; then log "identity-restore: another operation is already running"; return 1; fi
+  if any_pkg_running; then
+    log "identity-restore: refused because a configured package is still running"
+    release_run_lock
+    return 2
+  fi
+  identity_restore_internal
+  rc=$?
+  release_run_lock
+  return "$rc"
+}
+
+cmd_boot() {
+  ensure_ready || return 1
+  identity_boot_apply
+}
+
+cmd_reset_baseline() {
+  ensure_ready || return 1
+  if ! acquire_run_lock; then log "reset-baseline: another operation is already running"; return 1; fi
+  rm -f "$BASELINE_DIR/mediadrm.list" "$BASELINE_DIR/persist_top.list" 2>/dev/null || true
+  log "baseline: system-extra baselines cleared; the next Action will snapshot current files and clean no system-extra files on that run"
+  release_run_lock
+}
+
+cmd_restore() {
+  ensure_ready || return 1
+  backup_id="${1:-latest}"
+  if [ "$backup_id" = latest ]; then
+    backup_id=$(ls -1 "$BACKUP_DIR" 2>/dev/null | grep -v '^\.' | sort | tail -n 1)
+  fi
+  case "$backup_id" in ''|.*|*[!A-Za-z0-9._-]*) log "restore: invalid or missing backup id"; return 1;; esac
+  bdir="$BACKUP_DIR/$backup_id"
+  if [ ! -d "$bdir" ] || [ ! -f "$bdir/manifest.tsv" ] || [ ! -f "$bdir/bases.tsv" ]; then
+    log "restore: backup not found or incomplete: $backup_id"
+    return 1
+  fi
+  while IFS='	' read -r key user pkg base; do
+    [ -n "$pkg" ] || continue
+    if pkg_running "$pkg"; then
+      log "restore: refused because $pkg is still running"
+      return 2
+    fi
+  done < "$bdir/bases.tsv"
+  if ! acquire_run_lock; then log "restore: another operation is already running"; return 1; fi
+
+  failed=0
+  restored=0
+  while IFS='	' read -r key rel owner; do
+    [ -n "$key" ] || continue
+    if ! safe_rel "$rel"; then
+      log "restore: unsafe path in manifest skipped"
+      failed=$((failed + 1))
+      continue
+    fi
+    base=$(awk -F '\t' -v k="$key" '$1==k { print $4; exit }' "$bdir/bases.tsv")
+    if [ -z "$base" ]; then
+      log "restore: unknown base key in manifest: $key"
+      failed=$((failed + 1))
+      continue
+    fi
+    src="$bdir/files/$key/$rel"
+    dest="$base/$rel"
+    if [ ! -e "$src" ] && [ ! -L "$src" ]; then
+      log "restore: backup payload missing for $key/$rel"
+      failed=$((failed + 1))
+      continue
+    fi
+    if ! mkdir -p "$(dirname "$dest")" || ! rm -rf "$dest"; then
+      log "restore: cannot prepare destination for $key/$rel"
+      failed=$((failed + 1))
+      continue
+    fi
+    if cp -a "$src" "$dest" 2>/dev/null; then
+      case "$owner" in
+        [0-9]*:[0-9]*)
+          if ! chown -R "$owner" "$dest" 2>/dev/null; then
+            log "restore: ownership could not be restored for $key/$rel"
+            failed=$((failed + 1))
+            continue
+          fi
+          ;;
+        *) log "restore: invalid owner metadata skipped for $key/$rel";;
+      esac
+      restored=$((restored + 1))
+    else
+      log "restore: copy failed for $key/$rel"
+      failed=$((failed + 1))
+    fi
+  done < "$bdir/manifest.tsv"
+
+  if [ "$failed" -eq 0 ]; then
+    date '+%Y-%m-%d %H:%M:%S' > "$bdir/restored_at" 2>/dev/null || true
+    log "restore: restored $restored item(s) from $backup_id"
+    release_run_lock
+    return 0
+  fi
+  log "restore: finished with $failed problem(s); restored=$restored; backup kept"
+  release_run_lock
+  return 1
+}
+
+cmd_backups() {
+  ensure_ready || return 1
+  found=0
+  for d in "$BACKUP_DIR"/*; do
+    [ -d "$d" ] || continue
+    name=${d##*/}
+    case "$name" in .*) continue;; esac
+    found=1
+    if [ -f "$d/restored_at" ]; then
+      printf '%s\trestored(%s)\n' "$name" "$(cat "$d/restored_at" 2>/dev/null || true)"
+    else
+      printf '%s\tavailable\n' "$name"
+    fi
+  done | sort
+  if [ "$found" = 0 ]; then echo "(no backups)"; fi
+}
+
+cmd_status() {
+  ensure_ready || return 1
+  echo "antimark_guard v$VERSION"
+  echo "module_dir=$MODDIR"
+  echo "state_dir=$STATE"
+  echo "data_root=$DATA_ROOT"
+  echo "enabled=$ENABLED dry_run=$DRY_RUN watch=$WATCH watch_interval=$WATCH_INTERVAL after_exit_delay=$AFTER_EXIT_DELAY"
+  echo "system_extra=$SYSTEM_EXTRA_ENABLE mediadrm_dir=$MEDIADRM_DIR persist_top_dir=$PERSIST_DIR"
+  for pair in "mediadrm:mediadrm.list" "persist_top:persist_top.list"; do
+    blabel=${pair%%:*}
+    bfile="$BASELINE_DIR/${pair#*:}"
+    if [ -f "$bfile" ]; then
+      bn=$(wc -l < "$bfile" 2>/dev/null | tr -d ' ')
+      echo "baseline_$blabel=present(${bn:-0} file(s))"
+    else
+      echo "baseline_$blabel=not_initialized"
+    fi
+  done
+  if [ -f "$STATE/disable" ]; then echo "disable_marker=present"; else echo "disable_marker=absent"; fi
+  if [ -n "$PKGS" ]; then
+    echo "packages:"
+    for p in $PKGS; do
+      r="$RULE_DIR/$p.rules"
+      if [ -f "$r" ]; then
+        n=$(grep -v -E '^(#|$)' "$r" 2>/dev/null | wc -l | tr -d ' ')
+        echo "  - $p (rules_file=yes, active_lines=${n:-0})"
+      else
+        echo "  - $p (rules_file=no)"
+      fi
+    done
+  else
+    echo "packages: (none configured)"
+  fi
+  pid=$(cat "$WATCH_LOCK/pid" 2>/dev/null || true)
+  if is_uint "$pid" && [ "$pid" -gt 1 ] && kill -0 "$pid" 2>/dev/null; then
+    echo "watcher=running(pid=$pid)"
+  else
+    echo "watcher=not_running"
+  fi
+  count=0
+  for d in "$BACKUP_DIR"/*; do [ -d "$d" ] || continue; case "${d##*/}" in .*) continue;; esac; count=$((count + 1)); done
+  echo "backups=$count"
+  echo "identity_enable=$IDENTITY_ENABLE identity_props=$IDENTITY_PROPS rotate_on_clean=$IDENTITY_ROTATE_ON_CLEAN"
+  echo "identity_options rotate_imei=$IDENTITY_ROTATE_IMEI rotate_android_id=$IDENTITY_ROTATE_ANDROID_ID rotate_cpuid=$IDENTITY_ROTATE_CPUID rotate_settings_ids=$IDENTITY_ROTATE_SETTINGS_IDS android_id_packages=$ANDROID_ID_PACKAGES"
+  echo "templates_dir=$TEMPLATE_DIR"
+  if [ -f "$STATE/identity_disabled" ]; then echo "identity_overlay=restored_or_manually_disabled"; fi
+  rp=$(find_resetprop 2>/dev/null || true)
+  if [ -s "$IDENTITY_FILE" ] && [ -n "$rp" ]; then
+    total=0; applied=0
+    while IFS='	' read -r p fake; do
+      [ -n "$p" ] || continue
+      total=$((total + 1))
+      now=$("$rp" "$p" 2>/dev/null || true)
+      [ "$now" = "$fake" ] && applied=$((applied + 1))
+    done < "$IDENTITY_FILE"
+    if [ "$total" -gt 0 ] && [ "$applied" -eq "$total" ]; then
+      echo "identity_overlay=applied($applied/$total properties; values not shown)"
+    else
+      echo "identity_overlay=stale_or_partial($applied/$total properties)"
+    fi
+    echo "identity_snapshot=$( [ -s "$ORIG_FILE" ] && echo present_root_only || echo absent )"
+  else
+    echo "identity_overlay=off"
+  fi
+  hpending=0
+  [ -f "$PENDING_SSAID_FILE" ] && hpending=$(wc -l < "$PENDING_SSAID_FILE" 2>/dev/null | tr -d ' ')
+  if [ "${hpending:-0}" -gt 0 ]; then
+    echo "identity_android_id=pending_next_boot(${hpending} row(s))"
+  elif [ -n "$(ls -A "$ORIG_SSAID_DIR" 2>/dev/null)" ]; then
+    echo "identity_android_id=changed_files_backup_present"
+  else
+    echo "identity_android_id=off_or_unmodified"
+  fi
+  hhist=0
+  [ -f "$HISTORY_FILE" ] && hhist=$(wc -l < "$HISTORY_FILE" 2>/dev/null | tr -d ' ')
+  hbatches=$(find "$BATCH_DIR" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l | tr -d ' ')
+  echo "identity_history_entries=${hhist:-0} identity_batches=${hbatches:-0}"
+  if [ -f "$STATE/last_action.txt" ]; then
+    echo "last_action: $(cat "$STATE/last_action.txt" 2>/dev/null || true)"
+  else
+    echo "last_action: (none)"
+  fi
+}
+
+cmd_stop() {
+  ensure_ready || return 1
+  pid=$(cat "$WATCH_LOCK/pid" 2>/dev/null || true)
+  if is_uint "$pid" && [ "$pid" -gt 1 ] && kill -0 "$pid" 2>/dev/null; then
+    kill "$pid" 2>/dev/null || true
+    sleep 1
+    if kill -0 "$pid" 2>/dev/null; then kill -9 "$pid" 2>/dev/null || true; fi
+    rm -rf "$WATCH_LOCK" 2>/dev/null || true
+    log "watcher: stopped pid=$pid"
+  else
+    rm -rf "$WATCH_LOCK" 2>/dev/null || true
+    echo "watcher: not running"
+  fi
+}
+
+cmd_uninstall() {
+  ensure_ready || return 1
+  if [ -s "$ORIG_FILE" ] || [ -s "$IDENTITY_FILE" ] || [ -s "$ORIG_SETTINGS_FILE" ] || [ -s "$PENDING_SSAID_FILE" ] || [ -n "$(ls -A "$ORIG_SSAID_DIR" 2>/dev/null)" ]; then
+    identity_restore_internal || true
+  fi
+  pid=$(cat "$WATCH_LOCK/pid" 2>/dev/null || true)
+  if is_uint "$pid" && [ "$pid" -gt 1 ] && kill -0 "$pid" 2>/dev/null; then
+    kill "$pid" 2>/dev/null || true
+    sleep 1
+    if kill -0 "$pid" 2>/dev/null; then kill -9 "$pid" 2>/dev/null || true; fi
+  fi
+  rm -rf "$WATCH_LOCK" "$RUN_LOCK" "$STATE/run/watch" 2>/dev/null || true
+  touch "$STATE/disabled_by_uninstall" 2>/dev/null || true
+  log "uninstall: watcher stopped and runtime properties plus Android ID backups restored if present; config/backups kept in $STATE"
+}
+
+# ---------- watcher ----------
+
+watch_cleanup() {
+  rm -rf "$WATCH_LOCK" 2>/dev/null || true
+}
+
+watch_signal() {
+  watch_cleanup
+  exit 0
+}
+
+acquire_watch_lock() {
+  mkdir -p "$RUN_DIR" 2>/dev/null || return 1
+  if mkdir "$WATCH_LOCK" 2>/dev/null; then
+    printf '%s\n' "$$" > "$WATCH_LOCK/pid"
+    return 0
+  fi
+  old=$(cat "$WATCH_LOCK/pid" 2>/dev/null || true)
+  if is_uint "$old" && [ "$old" -gt 1 ] && kill -0 "$old" 2>/dev/null; then
+    return 1
+  fi
+  rm -rf "$WATCH_LOCK" 2>/dev/null || true
+  mkdir "$WATCH_LOCK" 2>/dev/null || return 1
+  printf '%s\n' "$$" > "$WATCH_LOCK/pid"
+  return 0
+}
+
+cmd_service() {
+  ensure_ready || return 1
+  if [ "$WATCH" != 1 ]; then
+    # Action-only mode: do not leave a background watcher behind.
+    log "watcher: disabled in config (WATCH=$WATCH); service not started"
+    exit 0
+  fi
+  if ! acquire_watch_lock; then
+    log "watcher: already running; duplicate service skipped"
+    exit 0
+  fi
+  trap watch_cleanup EXIT
+  trap watch_signal INT TERM HUP
+  rm -rf "$STATE/run/watch" 2>/dev/null || true
+  mkdir -p "$STATE/run/watch" 2>/dev/null || true
+  log "watcher: started pid=$$ interval=$WATCH_INTERVAL delay=$AFTER_EXIT_DELAY"
+  identity_apply_internal || true
+  while :; do
+    load_config
+    if [ "$WATCH" = 1 ]; then
+      trigger_exit=0
+      for pkg in $PKGS; do
+        now=0
+        if pkg_running "$pkg"; then now=1; fi
+        sf="$STATE/run/watch/$pkg.state"
+        prev=""
+        [ -f "$sf" ] && prev=$(cat "$sf" 2>/dev/null || true)
+        if [ "$prev" = 1 ] && [ "$now" = 0 ]; then
+          trigger_exit=1
+          log "watcher: $pkg is no longer running"
+        fi
+        printf '%s\n' "$now" > "$sf" 2>/dev/null || true
+      done
+      if [ "$trigger_exit" = 1 ]; then
+        sleep "$AFTER_EXIT_DELAY"
+        if any_pkg_running; then
+          log "watcher: a configured package is still running after delay; cycle skipped"
+        else
+          perform_cycle watcher || log "watcher: cycle ended with rc=$?"
+        fi
+      fi
+    fi
+    sleep "$WATCH_INTERVAL"
+  done
+}
+
+usage() {
+  cat <<'EOF'
+antimark_guard core
+Usage: antimark <command>
+  status            Show config, baselines, watcher, backups and identity status
+  action | run      Manual cycle: clean files, then rotate identifiers if enabled
+  rotate-id         Rotate SN/IMEI runtime properties now; stage Android ID for next boot
+  identity-restore  Restore original runtime properties and Android ID files; disable auto reapply
+  reset-baseline    Forget system-extra baselines; next Action re-snapshots them
+  backups           List byte backups
+  restore [id]      Restore a backup (default: latest)
+  stop              Stop the watcher
+  uninstall         Restore runtime properties + Android ID backups and stop watcher
+  boot              Apply pending Android ID + saved runtime properties (called at boot)
+  service           Foreground watcher (normally started by service.sh)
+EOF
+}
+
+main() {
+  if [ "$(id -u 2>/dev/null || echo 1)" != 0 ]; then
+    echo "antimark: must be run as root" >&2
+    exit 1
+  fi
+  cmd="${1:-status}"
+  [ "$#" -gt 0 ] && shift
+  case "$cmd" in
+    boot) cmd_boot;;
+    service) cmd_service;;
+    action|run) cmd_action;;
+    status) cmd_status;;
+    rotate-id) cmd_rotate_id;;
+    identity-restore|restore-identity) cmd_identity_restore;;
+    reset-baseline|baseline-reset) cmd_reset_baseline;;
+    restore) cmd_restore "${1:-latest}";;
+    backups) cmd_backups;;
+    stop) cmd_stop;;
+    uninstall) cmd_uninstall;;
+    version|-v|--version) echo "antimark_guard $VERSION";;
+    help|-h|--help) usage;;
+    *) usage; exit 2;;
+  esac
+}
+
+main "$@"

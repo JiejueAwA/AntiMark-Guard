@@ -1,0 +1,22 @@
+# EXAMPLE ONLY - deliberately NOT active because packages.conf is empty.
+# These are filename-based candidates observed on a test device (2026-12-18),
+# not a guarantee that they hold a ban/device marker on your game version.
+# Review them, then copy to:
+#   /data/adb/antimark/rules/com.tencent.tmgp.sgame.rules
+# and add com.tencent.tmgp.sgame to packages.conf.
+#
+# Start in dry-run mode, read the log, narrow the list, and keep game saves,
+# login/account preferences and downloaded resources out of this list.
+# Do NOT add: shared_prefs/com.tencent.tmgp.sgame.v2.playerprefs.xml,
+#             shared_prefs/lastUserId.xml, or any account/login database.
+
+# Anti-cheat temporary marker area referenced by common cleanup guides.
+files/ano_tmp
+
+# Tencent SDK/device-ID related preference candidates seen in the data dir.
+# Uncomment only the ones you have verified on your own installation.
+#files/tdm_tmp
+#shared_prefs/tdm.xml
+#shared_prefs/qm_global_sp.xml
+#shared_prefs/QV1com.tencent.qimei.sdk.QimeiSDK*.xml
+#shared_prefs/new_b_log_ID_com.tencent.tmgp.sgame_*.xml

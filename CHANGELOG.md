@@ -1,0 +1,35 @@
+# AntiMark Guard Changelog
+
+## v0.1.5
+
+- 接入 Magisk / KernelSU 通用的 `updateJson` 更新源；每个 release 附件包含 `update.json`、`changelog.md`、`SHA256SUMS` 和可刷入 zip。
+- 新增 `tools/release.py`：一次生成带真实 GitHub 仓库地址的模块包、更新源和发布附件。
+- 新增 GitHub Actions 标签发版工作流：推送 `vX.Y.Z` 标签后自动构建并发布 GitHub Release。
+- 新增本变更日志和仓库忽略规则，避免把本地分析样本、测试快照和构建产物误提交到仓库。
+- 模块行为保持 v0.1.4；本次只增加更新/发布链路并提升版本号到 `v0.1.5`（versionCode 6）。
+
+## v0.1.4
+
+- SN 按厂商生成：小米 `{DEC:5}/{ALNUMU:9}`（如 `44793/F3WE03275`）；欧加真原机样式 `3B{ALNUMU:14}`（如 `3B66B1003VB00000`）；欧加真格机样式 `{ALPHAU:5}{DEC:3}`；通用回退 `{HEX:8}`。
+- 新增 `SERIAL_SCHEME=auto` 及显式 `xiaomi` / `oplus` / `oplus_wiped` / `generic` 模式。
+- MEID 改为 14 位纯数字；模板新增 `{ALNUMU:n}`、`{ALPHAU:n}`。
+
+## v0.1.3
+
+- 新增 `ro.boot.cpuid`、旧式 `settings secure android_id`、`secure bluetooth_address`、`global extm_uuid`、`system key_mqs_uuid` 的模板、校验、去重、原值快照与恢复。
+- 新增 `original_settings.tsv`；settings 标识符立即持久化并可由 `identity-restore` 还原。
+- 参考外部分析后，明确保留本模块的 SSAID 按行原子更新方案，不照搬 userkey 改写、OAID 裸写、构建指纹改写或 sysfs bind mount。
+
+## v0.1.2
+
+- 新增系统残留基线扫描：`/data/mediadrm` 全部新增普通文件；`/mnt/vendor/persist` 仅顶层新增普通文件，保护相机、指纹、支付/DRM 等子目录。
+- 新增标识符轮换框架：SN、IMEI1、IMEI2、MEID、Android ID；`rotate-id`、`identity-restore`、`reset-baseline` 和可编辑模板。
+- 默认仍为 `WATCH=0` 手动 Action。
+
+## v0.1.1
+
+- 默认改为纯手动 Action：`WATCH=0`、`service.sh` 不保留后台 watcher。
+
+## v0.1.0
+
+- 初版：应用私有文件白名单清理、dry-run 默认、备份/恢复、可选运行时 SN 属性覆盖、合成与真机测试。

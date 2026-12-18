@@ -1,0 +1,2 @@
+# Legacy `settings secure android_id` template (16 hex chars).
+{hex:16}

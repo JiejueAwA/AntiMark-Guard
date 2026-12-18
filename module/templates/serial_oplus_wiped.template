@@ -1,0 +1,3 @@
+# OPPO / Realme / OnePlus wiped-style 8-char random SN:
+# five uppercase letters first, then three digits (editable if you prefer another mix).
+{ALPHAU:5}{DEC:3}

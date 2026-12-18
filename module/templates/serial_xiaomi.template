@@ -1,0 +1,3 @@
+# Xiaomi / Redmi / POCO style: five digits, slash, nine uppercase alphanumerics.
+# Example shape: 44793/F3WE03275
+{DEC:5}/{ALNUMU:9}

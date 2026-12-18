@@ -1,0 +1,2 @@
+# ro.boot.cpuid style template (tested device format: 0x + 8 hex chars).
+0x{HEX:8}

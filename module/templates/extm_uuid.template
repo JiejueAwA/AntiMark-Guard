@@ -1,0 +1,2 @@
+# `settings global extm_uuid` template: UUID-shaped identifier.
+{hex:8}-{hex:4}-{hex:4}-{hex:4}-{hex:12}
