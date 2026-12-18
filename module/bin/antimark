@@ -4,7 +4,7 @@
 # never follow symlinks outside app data, never log identifier values.
 
 set -u
-VERSION="0.1.6"
+VERSION="0.1.7"
 PATH="/data/adb/ksu/bin:/data/adb/magisk:/data/adb/ap/bin:/data/adb/apd:/system/bin:/system/xbin:/vendor/bin:$PATH"
 export PATH
 
@@ -65,7 +65,7 @@ SYSTEM_EXTRA_ENABLE=1
 IDENTITY_ENABLE=0
 IDENTITY_PROPS="ro.serialno ro.boot.serialno ro.ril.oem.psno"
 IDENTITY_ROTATE_ON_CLEAN=1
-IDENTITY_ROTATE_IMEI=1
+IDENTITY_ROTATE_IMEI=0
 IDENTITY_ROTATE_ANDROID_ID=1
 IDENTITY_ROTATE_CPUID=1
 IDENTITY_ROTATE_SETTINGS_IDS=1
@@ -165,7 +165,7 @@ load_config() {
   IDENTITY_ENABLE=0
   IDENTITY_PROPS="ro.serialno ro.boot.serialno ro.ril.oem.psno"
   IDENTITY_ROTATE_ON_CLEAN=1
-  IDENTITY_ROTATE_IMEI=1
+  IDENTITY_ROTATE_IMEI=0
   IDENTITY_ROTATE_ANDROID_ID=1
   IDENTITY_ROTATE_CPUID=1
   IDENTITY_ROTATE_SETTINGS_IDS=1
@@ -180,7 +180,7 @@ load_config() {
   case "$SYSTEM_EXTRA_ENABLE" in 0|1) ;; *) SYSTEM_EXTRA_ENABLE=1;; esac
   case "$IDENTITY_ENABLE" in 0|1) ;; *) IDENTITY_ENABLE=0;; esac
   case "$IDENTITY_ROTATE_ON_CLEAN" in 0|1) ;; *) IDENTITY_ROTATE_ON_CLEAN=0;; esac
-  case "$IDENTITY_ROTATE_IMEI" in 0|1) ;; *) IDENTITY_ROTATE_IMEI=1;; esac
+  case "$IDENTITY_ROTATE_IMEI" in 0|1) ;; *) IDENTITY_ROTATE_IMEI=0;; esac
   case "$IDENTITY_ROTATE_ANDROID_ID" in 0|1) ;; *) IDENTITY_ROTATE_ANDROID_ID=1;; esac
   case "$IDENTITY_ROTATE_CPUID" in 0|1) ;; *) IDENTITY_ROTATE_CPUID=1;; esac
   case "$IDENTITY_ROTATE_SETTINGS_IDS" in 0|1) ;; *) IDENTITY_ROTATE_SETTINGS_IDS=1;; esac

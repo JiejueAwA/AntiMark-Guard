@@ -1,5 +1,11 @@
 # AntiMark Guard Changelog
 
+## v0.1.7
+
+- **安全默认值**：`IDENTITY_ROTATE_IMEI` 改为 `0`。在小米 10 Pro 实测中，开启 IMEI/MEID 属性轮换后，下一次开机 modem 报 `CRITICAL_DATA_CHECK_FAILE`，`errimei_dev` 报 NV 校验失败并强制重启到 recovery；关闭身份覆盖并恢复原始 SSAID 后手机正常开机。
+- 仍可用 SN、Android ID 等属性/SSAID 模板（保持 `IDENTITY_ENABLE=0` 的默认手动开关）；已知该机型上不要开启 IMEI/MEID 属性覆盖。
+- README 增加事故说明与恢复方法；真实 settings 写入 `Failed transaction` 的已知问题尚未修复。
+
 ## v0.1.6
 
 - 模块作者字段改为 `d3Ck`。
