@@ -1,4 +1,4 @@
-# AntiMark Guard（防标记模块）v0.1.9
+# AntiMark Guard（防标记模块）v0.1.10
 
 一个**默认纯手动 Action、默认 dry-run、默认未绑定任何应用**的 KernelSU / Magisk / APatch 模块，包含三部分：
 
@@ -113,12 +113,13 @@ IMEI/MEID 属性分组（写死在核心脚本中；不存在的属性自动跳�
   - **挂载/system.prop 实测（OnePlus，2026-12-19）**：临时新建一个只带 `system.prop` 的 KernelSU 模块，在开机早期注入 14 个 IMEI/MEID 属性；重启后 `getprop` 确认这些属性已全部为合法测试值。再次手动输入 `*#06#`，IMEI1/IMEI2/MEID 仍显示原机值，只有 SN 是新值。随后删除临时模块并重启，IMEI/MEID 属性数量回到 0，手机正常。另有静态证据：`/product/priv-app/Contacts/Contacts.apk` 的 dex 包含 `getImei`、`getMeid`、`TelephonyManager` 等调用，但没有 `persist.radio.imei`、`ro.ril.oem.imei` 等属性名。结论：挂载 `system.prop`/`build.prop` 和 resetprop 属同一层，不能改变这类设备的 `*#06#` IMEI；必须做应用/框架层（APK overlay 或 LSPosed/Zygisk）hook 才有机会。
 
   - OnePlus Pad OPD2407（Android 16 / ColorOS 16，SukiSU）实测：模块能正常 Action（rc=0），但默认 `IDENTITY_ENABLE=0`，所以直接点 Action 不会改身份。临时开启 SN+Android ID 后，Action 成功应用 2 个 SN 属性和暂存 5 行 Android ID；然而平板 `*#06#` 只显示 SN（没有 IMEI/MEID），并把 `ro.serialno`/`ro.boot.serialno` 改成 `3B...` 后仍显示原 19 位 `L632...` 工厂 SN，说明它不读这两个属性。`persist.sys.oplus.serialno` 为空，临时填测试值后 `*#06#` 仍不变；该值在 `/data/vendor` 等常见数据文件中也找不到，推测由 OPlus 设备/电话服务从工厂数据返回。平板没有 IMEI/MEID 属性。测试后已 `identity-restore` 并用备份恢复 `IDENTITY_ENABLE=0` 原配置；Android ID 的平板重启应用路径因恢复而未实际验证。要改平板 `*#06#` SN 需要应用/框架层 hook（与 IMEI 的结论相同）。
+  - v0.1.10 将默认改为 `IDENTITY_ENABLE=1`，手动 Action 默认轮换 SN、Android ID 与 cpuid；`IDENTITY_ROTATE_SETTINGS_IDS` 默认改为 `0`。小米系 IMEI 硬保护不变；未重跑设备测试，修改的是默认配置路径。
 
 ## 目录与打包文件
 
 | 路径 | 用途 |
 |---|---|
-| `dist/antimark_guard-v0.1.9.zip` | 本地按真实仓库构建的包；正式下载请用 GitHub Release 附件（Actions 重新构建，校验和以 Release 内 `SHA256SUMS` 为准） |
+| `dist/antimark_guard-v0.1.10.zip` | 本地按真实仓库构建的包；正式下载请用 GitHub Release 附件（Actions 重新构建，校验和以 Release 内 `SHA256SUMS` 为准） |
 | `dist/SHA256SUMS` | 成品包 SHA-256 |
 | `module/module.prop` | 模块元数据 |
 | `module/customize.sh` | 恢复安装后被 KernelSU 设为 0644 的脚本执行位 |
@@ -141,9 +142,9 @@ IMEI/MEID 属性分组（写死在核心脚本中；不存在的属性自动跳�
 
 ## 安装与默认值
 
-1. 用 KernelSU / SukiSU / Magisk / APatch 管理器刷入本仓库 [v0.1.9 Release](https://github.com/JiejueAwA/AntiMark-Guard/releases/tag/v0.1.9) 页下载的 `antimark_guard-v0.1.9.zip`（或在 root adb shell 用 `/data/adb/ksud module install <zip路径>`）。
+1. 用 KernelSU / SukiSU / Magisk / APatch 管理器刷入本仓库 [v0.1.10 Release](https://github.com/JiejueAwA/AntiMark-Guard/releases/tag/v0.1.10) 页下载的 `antimark_guard-v0.1.10.zip`（或在 root adb shell 用 `/data/adb/ksud module install <zip路径>`）。
 2. 重启一次，让模块进入正式模块目录并使 `post-fs-data.sh` 可运行。
-3. 首次启动默认值：`packages.conf` 为空、`ENABLED=1`、`DRY_RUN=1`、`WATCH=0`、`SYSTEM_EXTRA_ENABLE=1`、`IDENTITY_ENABLE=0`。没有后台常驻 watcher，也不会自动删改任何东西。第一次手动 Action 只会初始化系统残留基线并报告无匹配（除非你之后添加了包和规则）。
+3. 首次启动默认值：`packages.conf` 为空、`ENABLED=1`、`DRY_RUN=1`、`WATCH=0`、`SYSTEM_EXTRA_ENABLE=1`、`IDENTITY_ENABLE=1`、`IDENTITY_ROTATE_SETTINGS_IDS=0`。没有后台常驻 watcher，也不会自动删改任何东西。第一次手动 Action 只初始化系统残留基线并报告无匹配（除非你之后添加了包和规则），同时默认轮换身份。**已有设备的 `config.conf` 不会被升级覆盖**；要启用新默认请把文件里的 `IDENTITY_ENABLE` 改为 `1`，并建议把 `IDENTITY_ROTATE_SETTINGS_IDS` 保持为 `0`。
 4. 状态目录 `/data/adb/antimark` 根专用（700），配置/历史/模板默认 600。已有配置、模板、规则、历史不会在升级时被覆盖（缺失文件才从模块模板补齐）。
 
 ## 自动更新与 GitHub 发布
@@ -293,7 +294,7 @@ IDENTITY_ROTATE_ON_CLEAN=1
 IDENTITY_ROTATE_IMEI=0
 IDENTITY_ROTATE_ANDROID_ID=1
 IDENTITY_ROTATE_CPUID=1
-IDENTITY_ROTATE_SETTINGS_IDS=1
+IDENTITY_ROTATE_SETTINGS_IDS=0
 IDENTITY_ROTATE_BT_MAC=0
 ANDROID_ID_PACKAGES="*"
 SERIAL_SCHEME="auto"
@@ -301,7 +302,7 @@ SERIAL_SCHEME="auto"
 
 - `IDENTITY_ENABLE=1` 后，`boot` 会应用已保存的运行时属性覆盖；若没有 `identity.tsv`，会生成一组完整新标识符（开机模式会立即写入暂存的 Android ID 文件）。
 - `IDENTITY_ROTATE_IMEI` 默认 `0`；小米系（Xiaomi/Redmi/POCO）设备运行时强制 `0`，写 `1` 也会被忽略（开启会触发 recovery 重启）；`IDENTITY_ROTATE_ANDROID_ID=0` 可关闭 Android ID 暂存。
-- `IDENTITY_ROTATE_CPUID=0` 可关闭 `ro.boot.cpuid`；`IDENTITY_ROTATE_SETTINGS_IDS=0` 可关闭旧式 Android ID、蓝牙地址和 UUID 类 settings 标识符。
+- `IDENTITY_ROTATE_CPUID=0` 可关闭 `ro.boot.cpuid`；`IDENTITY_ROTATE_SETTINGS_IDS` 默认 `0`（关闭旧式 Android ID、蓝牙地址和 UUID 类 settings 标识符；这些键在真实设备上会 `Failed transaction`）。
 - `IDENTITY_ROTATE_BT_MAC=1` 可启用蓝牙控制器 MAC 轮换（默认 `0`，不改变 Wi-Fi MAC，可能影响已有配对）。
 - `SERIAL_SCHEME` 默认 `auto`，可设为 `xiaomi`、`oplus`、`oplus_wiped`、`generic`；各模式规则见上文“SN / MEID 生成规则”。
 - `ANDROID_ID_PACKAGES="*"` 轮换 `settings_ssaid.xml` 中所有 16 位十六进制的应用行；也可以写包名列表（空格或逗号分隔），例如 `ANDROID_ID_PACKAGES="com.tencent.tmgp.sgame"`，仅改指定包。`userkey` 行和值长度不是 16 的行不会被选择。
@@ -387,13 +388,13 @@ SERIAL_SCHEME="auto"
 | `MAX_BACKUP_ENTRIES` | `1000` | 单轮最多匹配的顶层项目数；超限整轮中止 |
 | `LOG_MAX_KB` | `512` | 日志超过此大小轮转为 `antimark.log.1` |
 | `SYSTEM_EXTRA_ENABLE` | `1` | 是否启用 `/data/mediadrm` 与 `/mnt/vendor/persist` 顶层的基线扫描 |
-| `IDENTITY_ENABLE` | `0` | 是否启用设备标识符轮换/应用（与 `DRY_RUN` 独立） |
+| `IDENTITY_ENABLE` | `1` | 是否启用设备标识符轮换/应用（与 `DRY_RUN` 独立）；默认开启 |
 | `IDENTITY_PROPS` | `"ro.serialno ro.boot.serialno ro.ril.oem.psno"` | 要轮换的 SN 属性（限于 SN 白名单，属性不存在则跳过；`ro.ril.oem.psno` 是 MIUI `*#06#` 的 S/N 来源） |
 | `IDENTITY_ROTATE_ON_CLEAN` | `1` | Action/watcher 文件清理成功后是否自动轮换；`0` 时仍可显式 `rotate-id` |
 | `IDENTITY_ROTATE_IMEI` | `0` | 新轮换是否包含 IMEI1/IMEI2/MEID 运行时属性组；默认关闭，小米系硬保护会强制为 `0` |
 | `IDENTITY_ROTATE_ANDROID_ID` | `1` | 新轮换是否为选中包暂存新的 SSAID |
 | `IDENTITY_ROTATE_CPUID` | `1` | 新轮换是否包含 `ro.boot.cpuid` |
-| `IDENTITY_ROTATE_SETTINGS_IDS` | `1` | 新轮换是否包含实际存在且非 `null` 的旧式 Android ID、蓝牙地址和 UUID 类 settings 标识符 |
+| `IDENTITY_ROTATE_SETTINGS_IDS` | `0` | 新轮换是否包含实际存在且非 `null` 的旧式 Android ID、蓝牙地址和 UUID 类 settings 标识符；默认关闭 |
 | `IDENTITY_ROTATE_BT_MAC` | `0` | 是否轮换蓝牙控制器 MAC（写入 `/data/vendor/mac_addr/bt.mac` 并在重启后由 boot worker 重应用）；不改变 Wi-Fi MAC，默认关闭 |
 | `ANDROID_ID_PACKAGES` | `"*"` | `*` 为所有已存在 SSAID 应用行；或空格/逗号分隔的包名列表 |
 | `SERIAL_SCHEME` | `"auto"` | SN 厂商模式：`auto`、`xiaomi`、`oplus`、`oplus_wiped`、`generic`；默认按品牌与原始 SN 形态判断 |

@@ -1,5 +1,12 @@
 # AntiMark Guard Changelog
 
+## v0.1.10
+
+- 身份轮换默认开启：`IDENTITY_ENABLE=1`，手动 Action 即轮换 SN、Android ID（暂存到下次开机）与 `ro.boot.cpuid`。
+- 小米系 IMEI/MEID 硬保护保持有效；`IDENTITY_ROTATE_IMEI` 仍默认 `0`。
+- 默认 `IDENTITY_ROTATE_SETTINGS_IDS=0`（真实设备写入 legacy settings 键会 `Failed transaction`，避免默认 Action 返回失败）；需要时可在配置中显式改回 `1`。
+- 已有设备的 `config.conf` 不会被升级覆盖；要立即生效请把其中的 `IDENTITY_ENABLE` 改为 `1`（或删除配置让其按新默认重建）。
+
 ## v0.1.9
 
 - 新增可选 `IDENTITY_ROTATE_BT_MAC=1`：Action 生成合法的本地管理蓝牙 MAC，写入 `/data/vendor/mac_addr/bt.mac` 并重启蓝牙；保存的新地址在重启后由一次性 boot worker 重新写回（原厂 `vendor.nv_mac` 每次开机会先还原原始值）。

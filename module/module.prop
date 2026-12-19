@@ -1,6 +1,6 @@
 id=antimark_guard
 name=AntiMark Guard
-version=v0.1.9
-versionCode=10
+version=v0.1.10
+versionCode=11
 author=d3Ck
 description=仅手动 Action 触发；可逆清理与标识符轮换；厂商 SN/纯数字 MEID/IMEI/Android ID/CPU-ID/settings 模板；支持 GitHub Release 更新。
